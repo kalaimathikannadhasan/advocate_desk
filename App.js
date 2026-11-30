@@ -1,3 +1,9 @@
+// Advocate Desk single-file frontend update.
+// Existing Supabase tables and storage are reused. Status must accept Won.
+// Storage SELECT/INSERT/DELETE policies must restrict access to the owner.
+// Hearing reminders are in-app only; background alarms require Expo setup.
+// Supreme Court section links to official sources; no automatic feed is implemented.
+// Fee summaries aggregate existing records, not a separate instalment ledger.
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   SafeAreaView, View, Text, TextInput, TouchableOpacity,
@@ -67,7 +73,9 @@ async function saveWorkbook(book, filename) {
 
 
 
-const tabs = ["Dashboard", "Clients", "Cases", "Hearings", "Fees", "Advocate"];
+const tabs = ["Dashboard", "Clients", "Cases", "Civil Cases", "Criminal Cases", "Won Cases", "Court Orders", "Supreme Court", "Hearings", "Fees", "Documents", "Advocate"];
+const isWon = c => String(c.status || "").trim().toLowerCase() === "won";
+const category = c => String(c.case_type || "").trim().toLowerCase();
 
 const emptyClient = { name: "", phone: "", email: "", address: "", notes: "" };
 const emptyCase = {
@@ -401,11 +409,11 @@ export default function App() {
 
   const refreshDocuments = async (target) => {
     const rows = await listDocuments(userId, target.kind, target.id);
-    if (activeUser.current === userId) setDocuments(rows);
+    if (activeUser.current === userId) setDocuments(target.orderOnly ? rows.filter(row => displayFileName(row.name).startsWith("CourtOrder_")) : rows);
   };
 
   const openDocuments = (kind, row) => runDocumentTask(async () => {
-    const target = { kind, id: row.id, title: kind === "client" ? row.name : row.case_number };
+    const target = { kind: kind === "order" ? "case" : kind, orderOnly: kind === "order", id: row.id, title: kind === "client" ? row.name : row.case_number };
     setDocumentTarget(target); setDocuments([]);
     await refreshDocuments(target);
   });
@@ -432,7 +440,7 @@ export default function App() {
       if (!bytes.byteLength || bytes.byteLength > MAX_BYTES) throw new Error("File must be non-empty and at most 10 MB.");
       if (activeUser.current !== userId) throw new Error("Session changed. Please sign in again.");
       const safeName = asset.name.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 150);
-      const name = `${Date.now()}-${Math.random().toString(36).slice(2)}__${safeName}`;
+      const name = `${Date.now()}-${Math.random().toString(36).slice(2)}__${target.orderOnly ? "CourtOrder_" : ""}${safeName}`;
       const path = `${documentFolder(userId, target.kind, target.id)}/${name}`;
       const { error } = await supabase.storage.from(BUCKET).upload(path, bytes, { contentType: allowedTypes[ext], upsert: false });
       if (error) throw error;
@@ -456,6 +464,25 @@ export default function App() {
     } else { await Linking.openURL(data.signedUrl); }
   });
 
+  const openDocumentFile = file => runDocumentTask(async () => {
+    const path = `${documentFolder(userId, documentTarget.kind, documentTarget.id)}/${file.name}`;
+    const { data, error } = await supabase.storage.from(BUCKET).createSignedUrl(path, 60);
+    if (error) throw error;
+    if (activeUser.current === userId) await Linking.openURL(data.signedUrl);
+  });
+  const deleteDocument = file => {
+    const target = documentTarget;
+    const remove = () => runDocumentTask(async () => {
+      const { error } = await supabase.storage.from(BUCKET).remove([`${documentFolder(userId, target.kind, target.id)}/${file.name}`]);
+      if (error) throw error;
+      await refreshDocuments(target);
+    });
+    if (Platform.OS === "web") { if (window.confirm("Delete this document permanently?")) void remove(); }
+    else Alert.alert("Delete document", "Delete this document permanently?", [{text:"Cancel",style:"cancel"},{text:"Delete",style:"destructive",onPress:remove}]);
+  };
+  const openOfficial = async url => {
+    try { await Linking.openURL(url); } catch (e) { Alert.alert("Unable to open website", e.message); }
+  };
   const exportAllData = async () => {
     if (saveLock.current || logoutLock.current || !userId) return;
     saveLock.current = true; setSaving(true); setExporting(true); setExportError("");
@@ -510,7 +537,7 @@ export default function App() {
     setEditing(null);
     setFormError("");
     if (kind === "client") setClientForm({ ...emptyClient });
-    if (kind === "case") setCaseForm({ ...emptyCase, status: "Active" });
+    if (kind === "case") setCaseForm({ ...emptyCase, type: tab === "Criminal Cases" ? "Criminal" : "Civil", status: "Active" });
     if (kind === "payment") setPaymentForm({ ...emptyPayment });
     setModal(kind);
   };
@@ -760,20 +787,41 @@ export default function App() {
     0
   );
 
+  const [currentDate, setCurrentDate] = useState(() => new Date());
+  useEffect(() => {
+    const timer = setInterval(() => setCurrentDate(new Date()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+
+  const today = useMemo(() => {
+    const parts = new Intl.DateTimeFormat("en-GB", {
+      timeZone: "Asia/Kolkata", year: "numeric", month: "2-digit", day: "2-digit"
+    }).formatToParts(currentDate);
+    const get = type => parts.find(p => p.type === type).value;
+    return `${get("year")}-${get("month")}-${get("day")}`;
+  }, [currentDate]);
+
+  const todayHearings = useMemo(() => cases.filter(c =>
+    c.next_hearing === today && c.status === "Active"
+  ), [cases, today]);
+
   const upcoming = useMemo(() => {
-    const today = new Date().toISOString().slice(0, 10);
 
     return [...cases]
       .filter((c) => c.next_hearing && c.next_hearing >= today)
       .sort((a, b) => a.next_hearing.localeCompare(b.next_hearing));
-  }, [cases]);
+  }, [cases, today]);
 
+  const nearHearings = upcoming.filter(c => {
+    const days = (Date.parse(c.next_hearing) - Date.parse(today)) / 86400000;
+    return c.status === "Active" && days > 0 && days <= 7;
+  });
   const filteredClients = clients.filter((c) =>
     `${c.name || ""} ${c.phone || ""}`
       .toLowerCase().includes(search.toLowerCase())
   );
 
-  const filteredCases = cases.filter((c) =>
+  const filteredCases = cases.filter(c => (tab !== "Civil Cases" || category(c) === "civil") && (tab !== "Criminal Cases" || category(c) === "criminal") && (tab !== "Won Cases" || isWon(c))).filter((c) =>
     `${c.case_number || ""} ${getClientName(c.client_id)} ${c.case_type || ""}`
       .toLowerCase().includes(search.toLowerCase())
   );
@@ -862,7 +910,30 @@ if (!session) {
           <>
             <Text style={s.heading}>Good day, Advocate</Text>
             <Text style={s.muted}>Your office overview.</Text>
+            <Text style={s.currentDate}>{currentDate.toLocaleDateString("en-IN", {
+              weekday: "long", day: "numeric", month: "long", year: "numeric", timeZone: "Asia/Kolkata"
+            })}</Text>
+            {!loading && (
+              <View style={[s.notificationCard, todayHearings.length === 0 && s.notificationClear]}>
+                <Text accessibilityRole="header" style={s.notificationTitle}>🔔 Today's Hearings ({todayHearings.length})</Text>
+                {todayHearings.length === 0 ? (
+                  <Text style={s.body}>No hearings scheduled for today.</Text>
+                ) : todayHearings.map(c => (
+                  <View key={c.id} style={s.notificationItem}>
+                    <Text style={s.cardTitle}>Case: {c.case_number}</Text>
+                    <Text style={s.body}>Client: {getClientName(c.client_id)}</Text>
+                    <Text style={s.body}>Court: {c.court_name || "Not set"}</Text>
+                    <Text style={s.notificationDate}>Hearing scheduled for today</Text>
+                    <Button title="View / Edit Hearing" secondary onPress={() => openEdit("case", c)} disabled={saving || loggingOut} />
+                  </View>
+                ))}
+              </View>
+            )}
 
+            {!loading && nearHearings.length > 0 && <View style={s.notificationCard}>
+              <Text style={s.notificationTitle}>Hearings in the next 7 days ({nearHearings.length})</Text>
+              {nearHearings.map(c => <Text key={c.id} style={s.body}>{c.next_hearing} · {c.case_number} · {getClientName(c.client_id)}</Text>)}
+            </View>}
             <Button title="↻ Refresh All Data" secondary onPress={fetchAllData} disabled={loading || saving} />
             <Button title={exporting ? "Exporting..." : "Export All Data to Excel"} onPress={exportAllData} disabled={saving || loggingOut} />
             {!!exportError && <Text accessibilityRole="alert" style={{ color: "#DC2626" }}>{exportError}</Text>}
@@ -938,10 +1009,11 @@ if (!session) {
         )}
 
         {/* CASES */}
-        {tab === "Cases" && (
+        {["Cases", "Civil Cases", "Criminal Cases", "Won Cases"].includes(tab) && (
           <>
-            <Text style={s.heading}>Case Management</Text>
-            <Button title="+ Add Case" onPress={() => openAdd("case")} />
+            <Text style={s.heading}>{tab === "Cases" ? "Case Management" : tab}</Text>
+            {tab !== "Won Cases" && <Button title="+ Add Case" onPress={() => openAdd("case")} />}
+            {tab === "Won Cases" && <Text style={s.muted}>Set a case status to Won in Edit Case to include it here.</Text>}
 
             <TextInput
               style={s.search}
@@ -974,6 +1046,38 @@ if (!session) {
           </>
         )}
 
+        {tab === "Court Orders" && <>
+          <Text style={s.heading}>Court Order Library</Text>
+          <Text style={s.muted}>Select a case to save and manage its court orders. Won cases are marked below.</Text>
+          <TextInput style={s.search} value={search} onChangeText={setSearch} placeholder="Search case or client" />
+          {loading ? <Text style={s.empty}>Loading cases...</Text> : filteredCases.length === 0 ? <Text style={s.empty}>No cases found.</Text> : filteredCases.map(c => <View key={c.id} style={s.card}>
+            <Text style={s.cardTitle}>{c.case_number} {isWon(c) ? "· Won" : ""}</Text>
+            <Text style={s.body}>{getClientName(c.client_id)} · {c.court_name || "Court not set"}</Text>
+            <Button title="Manage Court Orders" onPress={() => openDocuments("order", c)} disabled={saving || loggingOut} />
+          </View>)}
+        </>}
+        {tab === "Supreme Court" && <>
+          <Text style={s.heading}>Supreme Court of India</Text>
+          <Text style={s.muted}>Open official sources for current judgments and orders. Automatic in-app synchronisation is not configured.</Text>
+          <View style={s.card}>
+            <Button title="Latest Orders" onPress={() => openOfficial("https://www.sci.gov.in/latest-orders/")} />
+            <Button title="Supreme Court Website" onPress={() => openOfficial("https://www.sci.gov.in/")} />
+            <Button title="Judgment Research (e-SCR)" onPress={() => openOfficial("https://scr.sci.gov.in/scrsearch/")} />
+          </View>
+        </>}
+        {tab === "Documents" && <>
+          <Text style={s.heading}>Client Documents</Text>
+          <TextInput style={s.search} value={search} onChangeText={setSearch} placeholder="Search client" />
+          {loading ? <Text style={s.empty}>Loading clients...</Text> : filteredClients.length === 0 ? <Text style={s.empty}>No clients found.</Text> : filteredClients.map(client => <View key={client.id} style={s.card}>
+            <Text style={s.cardTitle}>{client.name}</Text>
+            <Button title="Client Folder" onPress={() => openDocuments("client", client)} disabled={saving || loggingOut} />
+            {cases.filter(c => c.client_id === client.id).map(c => <View key={c.id} style={s.notificationItem}>
+              <Text style={s.body}>{c.case_number} · {c.case_type}</Text>
+              <Button title="Case Documents" secondary onPress={() => openDocuments("case", c)} disabled={saving || loggingOut} />
+              <Button title="Court Orders" secondary onPress={() => openDocuments("order", c)} disabled={saving || loggingOut} />
+            </View>)}
+          </View>)}
+        </>}
         {/* HEARINGS */}
         {tab === "Hearings" && (
           <>
@@ -1007,6 +1111,21 @@ if (!session) {
               <Text style={s.muted}>Total Received: {money(totalPaid)}</Text>
             </View>
 
+            <Text style={s.sectionTitle}>Client-wise Fee Summary</Text>
+            <Text style={s.muted}>Totals sum existing fee records. Edit the original record when recording further cumulative payments against the same fee.</Text>
+            {!loading && clients.map(client => {
+              const rows = payments.filter(p => p.client_id === client.id);
+              const total = rows.reduce((sum,p) => sum + Number(p.total_fee || 0), 0);
+              const paid = rows.reduce((sum,p) => sum + Number(p.paid_amount || 0), 0);
+              const balance = rows.reduce((sum,p) => sum + Math.max(0, Number(p.total_fee || 0) - Number(p.paid_amount || 0)), 0);
+              return <View key={client.id} style={s.card}>
+                <Text style={s.cardTitle}>{client.name}</Text>
+                <Text style={s.body}>Total fees: {money(total)}</Text>
+                <Text style={s.body}>Paid: {money(paid)}</Text>
+                <Text style={s.date}>Pending: {money(balance)}</Text>
+                <Button title="Add Fee Record" secondary onPress={() => { openAdd("payment"); setPaymentForm({...emptyPayment, client:client.name}); }} disabled={saving || loggingOut} />
+              </View>;
+            })}
             <Button title="+ Add Payment Record" onPress={() => openAdd("payment")} />
             <Button title="Refresh Payments" secondary onPress={fetchAllData} disabled={loading} />
 
@@ -1055,7 +1174,7 @@ if (!session) {
       <Modal visible={!!documentTarget} animationType="slide" onRequestClose={() => { if (!saveLock.current) setDocumentTarget(null); }}>
         <SafeAreaView style={s.modalSafe}>
           <View style={s.modalHeader}>
-            <Text style={s.heading}>Documents</Text>
+            <Text style={s.heading}>{documentTarget?.orderOnly ? "Court Orders" : "Documents"}</Text>
             <TouchableOpacity disabled={documentBusy} onPress={() => setDocumentTarget(null)}><Text style={s.close}>Close</Text></TouchableOpacity>
           </View>
           <ScrollView contentContainerStyle={{ padding: 18 }}>
@@ -1068,7 +1187,9 @@ if (!session) {
             {documents.map(file => <View key={file.id} style={s.card}>
               <Text style={s.cardTitle}>{displayFileName(file.name)}</Text>
               <Text style={s.muted}>{file.created_at ? new Date(file.created_at).toLocaleString() : ""}</Text>
+              <Button title="View File" secondary onPress={() => openDocumentFile(file)} disabled={saving || loggingOut} />
               <Button title="Download File" secondary onPress={() => downloadDocument(file)} disabled={saving || loggingOut} />
+              <Button title="Delete File" secondary onPress={() => deleteDocument(file)} disabled={saving || loggingOut} />
             </View>)}
           </ScrollView>
         </SafeAreaView>
@@ -1129,7 +1250,7 @@ if (!session) {
                   <Field label="Petitioner" value={caseForm.petitioner} onChangeText={(v) => setCaseForm({ ...caseForm, petitioner: v })} />
                   <Field label="Respondent" value={caseForm.respondent} onChangeText={(v) => setCaseForm({ ...caseForm, respondent: v })} />
                   <Field label="Judge name" value={caseForm.judge} onChangeText={(v) => setCaseForm({ ...caseForm, judge: v })} />
-                  <Field label="Status" value={caseForm.status ?? "Active"} onChangeText={v => setCaseForm(prev => ({ ...prev, status: v }))} />
+                  <Field label="Status (Active / Won / Lost / Closed)" value={caseForm.status ?? "Active"} onChangeText={v => setCaseForm(prev => ({ ...prev, status: v }))} />
                   <Field label="Case notes" value={caseForm.notes} onChangeText={(v) => setCaseForm({ ...caseForm, notes: v })} />
                   <Button title={saving ? "Saving..." : editing ? "Update Case" : "Save Case"} onPress={addCase} disabled={saving} />
                 </>
@@ -1156,6 +1277,12 @@ if (!session) {
 }
 
 const s = StyleSheet.create({
+  currentDate: { fontSize: 14, color: "#536078", fontWeight: "600", marginTop: 8, marginBottom: 12 },
+  notificationCard: { backgroundColor: "#FFF7ED", borderColor: "#FDBA74", borderWidth: 1, borderRadius: 12, padding: 16, marginTop: 12, marginBottom: 12 },
+  notificationClear: { backgroundColor: "#FFFFFF", borderColor: "#E1E6EF" },
+  notificationTitle: { fontSize: 16, fontWeight: "800", color: "#9A3412" },
+  notificationItem: { borderTopWidth: 1, borderTopColor: "#FED7AA", paddingTop: 12, marginTop: 12 },
+  notificationDate: { color: "#B91C1C", fontSize: 13, fontWeight: "700", marginTop: 8 },
   logoutButton: {
   backgroundColor: "#FEE2E2",
   paddingHorizontal: 16,

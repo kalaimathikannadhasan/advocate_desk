@@ -73,7 +73,7 @@ async function saveWorkbook(book, filename) {
 
 
 
-const tabs = ["Dashboard", "Clients", "Cases", "Civil Cases", "Criminal Cases", "Won Cases", "Court Orders", "Supreme Court", "eCourts", "Hearings", "Fees", "Documents", "Advocate"];
+const tabs = ["Dashboard", "Clients", "Cases", "Civil Cases", "Criminal Cases", "Won Cases", "Court Orders", "Supreme Court", "eCourts", "Notifications", "Hearings", "Fees", "Documents", "Advocate"];
 const isWon = c => String(c.status || "").trim().toLowerCase() === "won";
 const category = c => String(c.case_type || "").trim().toLowerCase();
 
@@ -338,6 +338,76 @@ export default function App() {
   const [courtError, setCourtError] = useState("");
   const [courtBusy, setCourtBusy] = useState(false);
   const courtRequest = useRef(0);
+  const [courtAlerts, setCourtAlerts] = useState([]);
+  const [alertOwner, setAlertOwner] = useState(null);
+  const [syncBusy, setSyncBusy] = useState(false);
+  const [syncMessage, setSyncMessage] = useState("");
+  const [autoCourtSync, setAutoCourtSync] = useState(false);
+  const syncLock = useRef(false);
+  const syncGeneration = useRef(0);
+  const trackedCnr = row => (row.notes || "").match(/(?:^|\n)CNR: ([A-Z0-9]{16})(?:\n|$)/)?.[1];
+  const unreadCount = alertOwner === userId ? courtAlerts.filter(a => !a.read).length : 0;
+  useEffect(() => {
+    syncGeneration.current += 1;
+    setCourtAlerts([]); setAlertOwner(userId); setSyncMessage("");
+    setAutoCourtSync(false); setSyncBusy(false);
+  }, [userId]);
+
+  const loadCourtAlerts = async (uid = userId) => {
+    if (!uid) return;
+    const { data, error } = await supabase.from("court_notifications").select("*").eq("user_id", uid).order("created_at", { ascending: false }).limit(200);
+    if (activeUser.current !== uid) return;
+    if (error) { setSyncMessage("Notification history unavailable: " + error.message); return; }
+    setCourtAlerts(data.map(a => ({ ...a, caseId: a.case_id, caseNumber: a.case_number, time: a.created_at })));
+  };
+  useEffect(() => {
+    if (!userId) return;
+    void loadCourtAlerts(userId);
+    const timer = setInterval(() => { void loadCourtAlerts(userId); }, 60000);
+    return () => clearInterval(timer);
+  }, [userId]);
+  const markCourtRead = async (id) => {
+    const uid = userId;
+    if (!uid) return;
+    let query = supabase.from("court_notifications").update({ read: true }).eq("user_id", uid);
+    query = id == null ? query.eq("read", false) : query.eq("id", id);
+    const { error } = await query;
+    if (activeUser.current !== uid) return;
+    if (error) setSyncMessage(error.message); else await loadCourtAlerts(uid);
+  };
+
+  const syncTrackedCases = async () => {
+    if (!userId || syncLock.current || courtBusy || loading || saving || loggingOut) return;
+    const uid = userId, generation = syncGeneration.current;
+    const tracked = cases.filter(trackedCnr);
+    if (!tracked.length) { setSyncMessage("No imported CNR cases to check."); return; }
+    syncLock.current = true; setSyncBusy(true); setSyncMessage("");
+    let succeeded = 0, failed = 0;
+    try {
+      for (const row of tracked) {
+        if (activeUser.current !== uid || syncGeneration.current !== generation) return;
+        try {
+          const key = trackedCnr(row);
+          const { data, error } = await supabase.functions.invoke("fetch-court-case", { body: { cnr: key } });
+          if (activeUser.current !== uid || syncGeneration.current !== generation) return;
+          if (error || !data || data.cnr_number !== key || typeof data.case_number !== "string" || !data.case_number.trim()) throw new Error("Invalid court response");
+          succeeded += 1;
+        } catch (_) { failed += 1; }
+      }
+      await loadCourtAlerts(uid);
+      if (activeUser.current === uid && syncGeneration.current === generation) setSyncMessage(`Checked ${succeeded} case(s); ${failed} failed. ${failed ? "Verify your authorised API / Edge Function configuration." : "Review detected changes before editing your cases."}`);
+    } finally {
+      syncLock.current = false;
+      if (activeUser.current === uid && syncGeneration.current === generation) setSyncBusy(false);
+    }
+  };
+  const syncLatest = useRef(syncTrackedCases);
+  syncLatest.current = syncTrackedCases;
+  useEffect(() => {
+    if (!userId || !autoCourtSync) return;
+    const timer = setInterval(() => { void syncLatest.current(); }, 15 * 60 * 1000);
+    return () => clearInterval(timer);
+  }, [userId, autoCourtSync]);
   useEffect(() => {
     courtRequest.current += 1;
     setCnr(""); setCourtResult(null); setCourtError(""); setCourtBusy(false);
@@ -347,7 +417,7 @@ export default function App() {
   // returning { case_number, case_type, court_name, next_hearing, petitioner,
   // respondent, judge_name, court_case_status, cnr_number }.
   const fetchCourtCase = async () => {
-    if (!userId || courtBusy || !/^[A-Z0-9]{16}$/.test(cnr)) return;
+    if (!userId || courtBusy || syncLock.current || !/^[A-Z0-9]{16}$/.test(cnr)) return;
     const request = ++courtRequest.current;
     setCourtBusy(true); setCourtError(""); setCourtResult(null);
     try {
@@ -356,7 +426,10 @@ export default function App() {
       if (!data || typeof data.case_number !== "string" || !data.case_number.trim() || data.cnr_number !== cnr) {
         throw new Error("Invalid or unmatched court response.");
       }
-      if (courtRequest.current === request && activeUser.current === userId) setCourtResult(data);
+      if (courtRequest.current === request && activeUser.current === userId) {
+        setCourtResult(data);
+        await loadCourtAlerts(userId);
+      }
     } catch (error) {
       if (courtRequest.current === request && activeUser.current === userId) setCourtError("Live lookup unavailable: " + (error.message || "Check backend configuration.") + " Use the official portal and manual import instead.");
     } finally {
@@ -915,6 +988,9 @@ if (!session) {
         {/* <View style={s.avatar}>
           <Text style={s.avatarText}>AD</Text>
         </View> */}
+        <TouchableOpacity accessibilityRole="button" accessibilityLabel={`Notifications, ${unreadCount} unread`} onPress={() => { setTab("Notifications"); setSearch(""); }} style={{padding:8}}>
+          <Text style={s.date}>🔔 {unreadCount || ""}</Text>
+        </TouchableOpacity>
         <TouchableOpacity
           style={[s.logoutButton, (loggingOut || saving) && { opacity: 0.5 }]}
           onPress={confirmLogout}
@@ -1104,6 +1180,33 @@ if (!session) {
             <Button title="Manage Court Orders" onPress={() => openDocuments("order", c)} disabled={saving || loggingOut} />
           </View>)}
         </>}
+        {tab === "Notifications" && <>
+          <Text style={s.heading}>Notifications ({unreadCount} unread)</Text>
+          <Text style={s.muted}>Saved court change notifications (latest 200). Review and verify changes before updating case records.</Text>
+          <Button title={syncBusy ? "Checking court cases..." : "Check eCourts Updates Now"} onPress={syncTrackedCases} disabled={syncBusy || courtBusy || loading || saving || loggingOut} />
+          <Button title={autoCourtSync ? "Stop automatic checks" : "Enable automatic checks (15 min)"} secondary onPress={() => setAutoCourtSync(v => !v)} />
+          <Text style={s.muted}>Automatic checks run only while this app is active and require a configured court data API. Alerts are saved in Supabase; push delivery is not enabled.</Text>
+          {!!syncMessage && <Text accessibilityRole="alert" style={s.body}>{syncMessage}</Text>}
+          <Button title="Mark All as Read" secondary onPress={() => markCourtRead(null)} disabled={!unreadCount} />
+          {alertOwner === userId && courtAlerts.map(a => <View key={a.id} style={[s.card, !a.read && {borderLeftWidth:4,borderLeftColor:"#D97706"}]}>
+            <Text style={s.cardTitle}>{a.title}</Text>
+            <Text style={s.body}>{a.caseNumber} · {a.cnr}</Text>
+            <Text style={s.body}>{a.message}</Text>
+            <Text style={s.muted}>{new Date(a.time).toLocaleString("en-IN", {timeZone:"Asia/Kolkata"})}</Text>
+            <Button title="Mark as Read" secondary disabled={a.read} onPress={() => markCourtRead(a.id)} />
+            <Button title="Verify on eCourts" secondary onPress={() => openOfficial("https://services.ecourts.gov.in/ecourtindia_v6/")} />
+            {cases.some(c => c.id === a.caseId) && <Button title="Review / Edit Case" secondary disabled={saving || loggingOut} onPress={() => openEdit("case", cases.find(c => c.id === a.caseId))} />}
+          </View>)}
+          {alertOwner === userId && !courtAlerts.length && <Text style={s.empty}>No court change alerts detected.</Text>}
+          <Text style={s.sectionTitle}>Today's and Upcoming Hearing Reminders</Text>
+          {[...todayHearings, ...nearHearings].map(c => <View key={c.id} style={s.card}>
+            <Text style={s.cardTitle}>{c.next_hearing === today ? "Hearing today" : "Upcoming hearing"}</Text>
+            <Text style={s.body}>{c.case_number} · {getClientName(c.client_id)}</Text>
+            <Text style={s.date}>{c.next_hearing}</Text>
+            <Button title="View / Edit Hearing" secondary onPress={() => openEdit("case", c)} disabled={saving || loggingOut} />
+          </View>)}
+          {!todayHearings.length && !nearHearings.length && <Text style={s.empty}>No hearings in the next 7 days.</Text>}
+        </>}
         {tab === "eCourts" && <>
           <Text style={s.heading}>eCourts Services</Text>
           <Text style={s.muted}>Search official court records and import verified case details.</Text>
@@ -1114,7 +1217,7 @@ if (!session) {
             }} />
             <Button title="Open Official CNR Search" onPress={() => openOfficial("https://services.ecourts.gov.in/ecourtindia_v6/")} />
             <Text style={s.muted}>Enter the CNR on the official site and complete its verification. Then return here to import manually.</Text>
-            <Button title={courtBusy ? "Fetching..." : "Fetch Case (Configured API)"} onPress={fetchCourtCase} disabled={courtBusy || saving || !/^[A-Z0-9]{16}$/.test(cnr)} />
+            <Button title={courtBusy ? "Fetching..." : "Fetch Case (Configured API)"} onPress={fetchCourtCase} disabled={courtBusy || syncBusy || saving || !/^[A-Z0-9]{16}$/.test(cnr)} />
             <Text style={s.muted}>Live retrieval requires an authorised backend Edge Function. It is not included in this file.</Text>
             {!!courtError && <Text accessibilityRole="alert" style={{color:"#DC2626", marginTop:8}}>{courtError}</Text>}
             {courtResult && <View style={s.notificationItem}>
@@ -1128,6 +1231,7 @@ if (!session) {
             <Button title="Judgment Search" onPress={() => openOfficial("https://judgments.ecourts.gov.in/")} />
             <Button title="eCourts Official Portal / Cause Lists" onPress={() => openOfficial("https://ecourts.gov.in/ecourts2.0/")} />
           </View>
+          <Button title="Court Notifications / Check Updates" secondary onPress={() => setTab("Notifications")} />
           <Text style={s.sectionTitle}>Imported Court Cases</Text>
           {cases.filter(c => /CNR: [A-Z0-9]{16}/.test(c.notes || "")).map(c => <View key={c.id} style={s.card}>
             <Text style={s.cardTitle}>{c.case_number}</Text>

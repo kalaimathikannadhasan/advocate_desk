@@ -1,50 +1,10 @@
-# Advocate Desk – React Native / Expo starter app
+# Advocate Desk – persistent eCourts notifications
 
-A beginner-friendly mobile app starter for advocate office management.
+1. Back up your project and database. This package is an update, not a standalone Expo project. Keep your existing lib/, screens/, package.json and .env.
+2. In Supabase SQL Editor run the migration under supabase/migrations once. It assumes the existing public.cases table has id, user_id (UUID), case_number, notes and next_hearing. Existing CNR tracking is through a line `CNR: <16-character CNR>` in notes. No existing case data is overwritten.
+3. Obtain a permitted API key from https://ecourtsindia.com/api/docs/ (independent paid provider, not the government website). Confirm account terms, data coverage and billing before enabling repeated checks.
+4. From your project root copy the supplied supabase/functions/fetch-court-case/index.ts into the same path. If necessary initialise the CLI project with `npx supabase init` before copying files. Link with `npx supabase login` and `npx supabase link --project-ref YOUR_PROJECT_REF`. Set ECOURTS_API_KEY via the Supabase dashboard Edge Function Secrets, or `npx supabase secrets set ECOURTS_API_KEY=YOUR_KEY` locally (avoid recording secrets in shell history). Deploy with `npx supabase functions deploy fetch-court-case --no-verify-jwt` (the function explicitly validates the user's access token with Supabase Auth on each request). Never put the key in App.js or EXPO_PUBLIC variables.
+5. Replace App.js and run `npx expo start --clear`.
+6. Test with a known CNR. Fetch, verify the response against the official portal, import against an existing client, then use Notifications > Check eCourts Updates Now. First observed order list is the baseline, not a new-order event. Changes in saved hearing date/status can generate alerts on the first check. Recheck unchanged data and confirm no duplicate alert. Mark as read, log out and back in, verify persistence. Test with another account to verify isolation.
 
-## Included modules
-- Dashboard with total cases, active cases, clients and pending fee summary
-- Client records: add, search and delete
-- Case records: case number, type, court, petitioner, respondent, judge, hearing date and notes
-- Upcoming hearing list
-- Fee/payment records and pending balance
-- Advocate profile form UI
-
-## Requirements
-- Node.js LTS
-- Expo Go app on an Android phone, or Android Studio emulator
-- Git
-
-## Run locally
-```bash
-npm install
-npx expo start
-```
-Scan the QR code using Expo Go. For Android emulator:
-```bash
-npm run android
-```
-
-## Upload to GitHub
-Create an empty repository on GitHub, then run these commands from this project folder:
-```bash
-git init
-git add .
-git commit -m "Initial Advocate Desk mobile app"
-git branch -M main
-git remote add origin https://github.com/YOUR_USERNAME/advocate-desk.git
-git push -u origin main
-```
-Replace `YOUR_USERNAME` with your GitHub username.
-
-## Important limitations
-This is a UI and local in-memory prototype. Records reset when the app reloads. It does not yet have a real backend, database, authentication, cloud backup, document upload, notifications or payment gateway.
-
-Before real advocate/client use, add:
-- Secure login with role-based access
-- Backend API and database with access controls
-- Encryption in transit and at rest, secure backups and audit logs
-- Private document storage and controlled sharing
-- Validation, consent and retention/deletion policies
-
-Do not enter real client names, phone numbers, case details or confidential legal documents into this demo.
+Limitations: latest 200 alerts displayed, unread count for displayed alerts; checks every 15 minutes only while the application is running and opted in. No server scheduler, OS push, provider refresh endpoint, cancellation inference from missing dates, or automatic editing of saved case fields in this release. The provider may return cached court information; verify on official portal. No live API/database or Expo runtime validation performed. Add rate limiting and user quotas before enabling paid lookups for untrusted users. API mapping follows published documentation; actual response must be tested. The SQL migration is intended to run once. Case-type codes returned by the provider need user review for correct Civil/Criminal classification.

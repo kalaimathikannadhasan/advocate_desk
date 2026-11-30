@@ -73,7 +73,7 @@ async function saveWorkbook(book, filename) {
 
 
 
-const tabs = ["Dashboard", "Clients", "Cases", "Civil Cases", "Criminal Cases", "Won Cases", "Court Orders", "Supreme Court", "Hearings", "Fees", "Documents", "Advocate"];
+const tabs = ["Dashboard", "Clients", "Cases", "Civil Cases", "Criminal Cases", "Won Cases", "Court Orders", "Supreme Court", "eCourts", "Hearings", "Fees", "Documents", "Advocate"];
 const isWon = c => String(c.status || "").trim().toLowerCase() === "won";
 const category = c => String(c.case_type || "").trim().toLowerCase();
 
@@ -333,6 +333,54 @@ export default function App() {
   };
 
   const userId = session?.user?.id;
+  const [cnr, setCnr] = useState("");
+  const [courtResult, setCourtResult] = useState(null);
+  const [courtError, setCourtError] = useState("");
+  const [courtBusy, setCourtBusy] = useState(false);
+  const courtRequest = useRef(0);
+  useEffect(() => {
+    courtRequest.current += 1;
+    setCnr(""); setCourtResult(null); setCourtError(""); setCourtBusy(false);
+  }, [userId]);
+
+  // Optional backend contract: deploy an authorised fetch-court-case Edge Function
+  // returning { case_number, case_type, court_name, next_hearing, petitioner,
+  // respondent, judge_name, court_case_status, cnr_number }.
+  const fetchCourtCase = async () => {
+    if (!userId || courtBusy || !/^[A-Z0-9]{16}$/.test(cnr)) return;
+    const request = ++courtRequest.current;
+    setCourtBusy(true); setCourtError(""); setCourtResult(null);
+    try {
+      const { data, error } = await supabase.functions.invoke("fetch-court-case", { body: { cnr } });
+      if (error) throw error;
+      if (!data || typeof data.case_number !== "string" || !data.case_number.trim() || data.cnr_number !== cnr) {
+        throw new Error("Invalid or unmatched court response.");
+      }
+      if (courtRequest.current === request && activeUser.current === userId) setCourtResult(data);
+    } catch (error) {
+      if (courtRequest.current === request && activeUser.current === userId) setCourtError("Live lookup unavailable: " + (error.message || "Check backend configuration.") + " Use the official portal and manual import instead.");
+    } finally {
+      if (courtRequest.current === request) setCourtBusy(false);
+    }
+  };
+
+  const prepareCourtImport = () => {
+    if (saving || loggingOut || !/^[A-Z0-9]{16}$/.test(cnr)) return;
+    if (cases.some(c => (c.notes || "").includes("CNR: " + cnr))) {
+      setCourtError("A case with this CNR is already saved. Edit the existing case instead."); return;
+    }
+    const r = courtResult || {};
+    const str = v => typeof v === "string" ? v : "";
+    const date = str(r.next_hearing);
+    setEditing(null); setFormError("");
+    setCaseForm({ ...emptyCase, number: str(r.case_number), type: str(r.case_type) || "Civil",
+      court: str(r.court_name), next: /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : "",
+      petitioner: str(r.petitioner), respondent: str(r.respondent), judge: str(r.judge_name),
+      status: /disposed|closed/i.test(str(r.court_case_status)) ? "Closed" : "Active",
+      notes: "CNR: " + cnr + "\nSource: " + (courtResult ? "Court data provider" : "Manual eCourts entry") + "\nCourt status: " + str(r.court_case_status) });
+    setModal("case");
+  };
+
   const requestId = useRef(0);
 
   // Fetch each table independently after authentication is ready.
@@ -1054,6 +1102,40 @@ if (!session) {
             <Text style={s.cardTitle}>{c.case_number} {isWon(c) ? "· Won" : ""}</Text>
             <Text style={s.body}>{getClientName(c.client_id)} · {c.court_name || "Court not set"}</Text>
             <Button title="Manage Court Orders" onPress={() => openDocuments("order", c)} disabled={saving || loggingOut} />
+          </View>)}
+        </>}
+        {tab === "eCourts" && <>
+          <Text style={s.heading}>eCourts Services</Text>
+          <Text style={s.muted}>Search official court records and import verified case details.</Text>
+          <View style={s.card}>
+            <Field label="CNR number (16 characters)" value={cnr} onChangeText={v => {
+              courtRequest.current += 1; setCourtBusy(false); setCourtResult(null); setCourtError("");
+              setCnr(v.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0,16));
+            }} />
+            <Button title="Open Official CNR Search" onPress={() => openOfficial("https://services.ecourts.gov.in/ecourtindia_v6/")} />
+            <Text style={s.muted}>Enter the CNR on the official site and complete its verification. Then return here to import manually.</Text>
+            <Button title={courtBusy ? "Fetching..." : "Fetch Case (Configured API)"} onPress={fetchCourtCase} disabled={courtBusy || saving || !/^[A-Z0-9]{16}$/.test(cnr)} />
+            <Text style={s.muted}>Live retrieval requires an authorised backend Edge Function. It is not included in this file.</Text>
+            {!!courtError && <Text accessibilityRole="alert" style={{color:"#DC2626", marginTop:8}}>{courtError}</Text>}
+            {courtResult && <View style={s.notificationItem}>
+              <Text style={s.cardTitle}>{courtResult.case_number}</Text>
+              {[["Court",courtResult.court_name],["Case type",courtResult.case_type],["Hearing",courtResult.next_hearing],["Status",courtResult.court_case_status]].map(([label,value]) => <Text key={label} style={s.body}>{label}: {typeof value === "string" ? value : "—"}</Text>)}
+            </View>}
+            <Button title={courtResult ? "Review & Import Case" : "Manual Case Import"} secondary onPress={prepareCourtImport} disabled={saving || courtBusy || !/^[A-Z0-9]{16}$/.test(cnr)} />
+          </View>
+          <View style={s.card}>
+            <Button title="High Court Services" onPress={() => openOfficial("https://hcservices.ecourts.gov.in/")} />
+            <Button title="Judgment Search" onPress={() => openOfficial("https://judgments.ecourts.gov.in/")} />
+            <Button title="eCourts Official Portal / Cause Lists" onPress={() => openOfficial("https://ecourts.gov.in/ecourts2.0/")} />
+          </View>
+          <Text style={s.sectionTitle}>Imported Court Cases</Text>
+          {cases.filter(c => /CNR: [A-Z0-9]{16}/.test(c.notes || "")).map(c => <View key={c.id} style={s.card}>
+            <Text style={s.cardTitle}>{c.case_number}</Text>
+            <Text style={s.body}>{(c.notes || "").match(/CNR: [A-Z0-9]{16}/)?.[0]}</Text>
+            <Text style={s.body}>{getClientName(c.client_id)} · {c.court_name || "—"}</Text>
+            <Text style={s.date}>Next hearing: {c.next_hearing || "Not set"}</Text>
+            <Button title="Edit Case / Hearing" secondary onPress={() => openEdit("case", c)} disabled={saving || loggingOut} />
+            <Button title="Manage Court Orders" secondary onPress={() => openDocuments("order", c)} disabled={saving || loggingOut} />
           </View>)}
         </>}
         {tab === "Supreme Court" && <>

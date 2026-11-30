@@ -1,5 +1,5 @@
 
-import React, { useState, useRef } from "react";
+import React, { useState, useRef, useEffect } from "react";
 
 import {
   View,
@@ -26,7 +26,147 @@ export default function LoginScreen({ onSignup }) {
   const [loading, setLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
 
+  // PWA installation states
+  const [isInstalled, setIsInstalled] = useState(false);
+  const [installing, setInstalling] = useState(false);
+  const [installMessage, setInstallMessage] = useState("");
+
   const loginLock = useRef(false);
+  const installLock = useRef(false);
+
+  // CHECK PWA INSTALLATION STATUS
+  useEffect(() => {
+    if (
+      Platform.OS !== "web" ||
+      typeof window === "undefined"
+    ) {
+      return;
+    }
+
+    const displayMode = window.matchMedia(
+      "(display-mode: standalone)"
+    );
+
+    const checkInstalled = () => {
+      setIsInstalled(
+        displayMode.matches ||
+        window.navigator.standalone === true ||
+        window.__advocateInstalled === true
+      );
+    };
+
+    const handleAppInstalled = () => {
+      window.__advocateInstallPrompt = null;
+      window.__advocateInstalled = true;
+
+      setIsInstalled(true);
+      setInstallMessage("");
+    };
+
+    checkInstalled();
+
+    window.addEventListener(
+      "appinstalled",
+      handleAppInstalled
+    );
+
+    displayMode.addEventListener?.(
+      "change",
+      checkInstalled
+    );
+
+    return () => {
+      window.removeEventListener(
+        "appinstalled",
+        handleAppInstalled
+      );
+
+      displayMode.removeEventListener?.(
+        "change",
+        checkInstalled
+      );
+    };
+  }, []);
+
+  // INSTALL APP FUNCTION
+  const handleInstallApp = async () => {
+    if (
+      Platform.OS !== "web" ||
+      typeof window === "undefined" ||
+      installLock.current ||
+      isInstalled
+    ) {
+      return;
+    }
+
+    setInstallMessage("");
+
+    const installPrompt =
+      window.__advocateInstallPrompt;
+
+    // Android Chrome / Desktop Chrome / Edge
+    if (installPrompt) {
+      installLock.current = true;
+      setInstalling(true);
+
+      try {
+        await installPrompt.prompt();
+
+        const result =
+          await installPrompt.userChoice;
+
+        if (result.outcome === "accepted") {
+          setInstallMessage(
+            "Installation accepted."
+          );
+        } else {
+          setInstallMessage(
+            "Installation cancelled. You can try again."
+          );
+        }
+      } catch (error) {
+        setInstallMessage(
+          "Unable to install automatically. Use your browser menu to install the app."
+        );
+      } finally {
+        window.__advocateInstallPrompt = null;
+        installLock.current = false;
+        setInstalling(false);
+      }
+
+      return;
+    }
+
+    // iPhone / iPad
+    const isIOS =
+      /iPhone|iPad|iPod/i.test(
+        window.navigator.userAgent
+      ) ||
+      (
+        window.navigator.platform === "MacIntel" &&
+        window.navigator.maxTouchPoints > 1
+      );
+
+    if (isIOS) {
+      setInstallMessage(
+        "Open this website in Safari, tap Share, then select Add to Home Screen."
+      );
+      return;
+    }
+
+    // HTTPS validation
+    if (!window.isSecureContext) {
+      setInstallMessage(
+        "App installation requires HTTPS. Please open the deployed HTTPS website."
+      );
+      return;
+    }
+
+    // Browser fallback
+    setInstallMessage(
+      "Open your Chrome or Edge browser menu and select Install App or Add to Home Screen, if available."
+    );
+  };
 
   // LOGIN FUNCTION
   const handleLogin = async () => {
@@ -35,7 +175,9 @@ export default function LoginScreen({ onSignup }) {
     setErrorMessage("");
 
     if (!email.trim() || !password) {
-      setErrorMessage("Enter email and password");
+      setErrorMessage(
+        "Enter email and password"
+      );
       return;
     }
 
@@ -52,20 +194,28 @@ export default function LoginScreen({ onSignup }) {
       if (error) throw error;
 
       if (!data?.session?.access_token) {
-        throw new Error("Access token not generated");
+        throw new Error(
+          "Access token not generated"
+        );
       }
 
       console.log("Login successful");
-
     } catch (error) {
-      console.error("Login Error:", error.message);
-
-      setErrorMessage(
-        error.message === "Invalid login credentials"
-          ? "Incorrect email or password."
-          : error.message || "Unable to login."
+      console.error(
+        "Login Error:",
+        error.message
       );
 
+      setErrorMessage(
+        error.message ===
+          "Invalid login credentials"
+          ? "Incorrect email or password."
+          : error.message ===
+            "Email not confirmed"
+          ? "Please verify your email before logging in."
+          : error.message ||
+            "Unable to login."
+      );
     } finally {
       loginLock.current = false;
       setLoading(false);
@@ -81,12 +231,19 @@ export default function LoginScreen({ onSignup }) {
       return;
     }
 
-    if (Platform.OS === "web") {
-      const url = new URL(window.location.href);
+    if (
+      Platform.OS === "web" &&
+      typeof window !== "undefined"
+    ) {
+      const url = new URL(
+        window.location.href
+      );
 
       url.searchParams.set("signup", "1");
 
-      window.location.assign(url.toString());
+      window.location.assign(
+        url.toString()
+      );
     }
   };
 
@@ -100,7 +257,9 @@ export default function LoginScreen({ onSignup }) {
       }
     >
       <ScrollView
-        contentContainerStyle={styles.scrollContainer}
+        contentContainerStyle={
+          styles.scrollContainer
+        }
         keyboardShouldPersistTaps="handled"
         showsVerticalScrollIndicator={false}
       >
@@ -110,7 +269,7 @@ export default function LoginScreen({ onSignup }) {
             isDesktop && styles.desktopCard,
           ]}
         >
-          {/* LOGO */}
+          {/* APPLICATION LOGO */}
 
           <View style={styles.logoContainer}>
             <MaterialCommunityIcons
@@ -195,7 +354,9 @@ export default function LoginScreen({ onSignup }) {
             accessibilityRole="button"
           >
             {loading ? (
-              <ActivityIndicator color="#FFFFFF" />
+              <ActivityIndicator
+                color="#FFFFFF"
+              />
             ) : (
               <Text style={styles.buttonText}>
                 Login
@@ -203,12 +364,96 @@ export default function LoginScreen({ onSignup }) {
             )}
           </TouchableOpacity>
 
+          {/* INSTALL APP BUTTON */}
+
+          {Platform.OS === "web" &&
+            !isInstalled && (
+              <TouchableOpacity
+                style={[
+                  styles.installButton,
+                  installing &&
+                    styles.disabledButton,
+                ]}
+                onPress={handleInstallApp}
+                disabled={installing || loading}
+                accessibilityRole="button"
+                accessibilityLabel="Install Advocate Desk application"
+              >
+                {installing ? (
+                  <ActivityIndicator
+                    color="#182B4D"
+                  />
+                ) : (
+                  <>
+                    <MaterialCommunityIcons
+                      name="download-outline"
+                      size={21}
+                      color="#182B4D"
+                    />
+
+                    <Text
+                      style={
+                        styles.installButtonText
+                      }
+                    >
+                      Install App
+                    </Text>
+                  </>
+                )}
+              </TouchableOpacity>
+            )}
+
+          {/* INSTALLED STATUS */}
+
+          {Platform.OS === "web" &&
+            isInstalled && (
+              <View
+                style={styles.installedContainer}
+              >
+                <MaterialCommunityIcons
+                  name="check-circle"
+                  size={18}
+                  color="#15803D"
+                />
+
+                <Text
+                  style={styles.installedText}
+                >
+                  App Installed
+                </Text>
+              </View>
+            )}
+
+          {/* INSTALLATION MESSAGE */}
+
+          {!!installMessage && (
+            <View
+              style={
+                styles.installMessageContainer
+              }
+              accessibilityLiveRegion="polite"
+            >
+              <Text
+                style={
+                  styles.installMessageText
+                }
+              >
+                {installMessage}
+              </Text>
+            </View>
+          )}
+
           {/* EMPLOYEE SIGNUP LINK */}
 
           {(Platform.OS === "web" ||
-            typeof onSignup === "function") && (
-            <View style={styles.signupContainer}>
-              <Text style={styles.signupText}>
+            typeof onSignup ===
+              "function") && (
+            <View
+              style={styles.signupContainer}
+            >
+              <Text
+                style={styles.signupText}
+              >
                 New employee?
               </Text>
 
@@ -217,8 +462,10 @@ export default function LoginScreen({ onSignup }) {
                 disabled={loading}
                 accessibilityRole="link"
               >
-                <Text style={styles.signupLink}>
-                  Sign Up
+                <Text
+                  style={styles.signupLink}
+                >
+                  Create an account / Sign up
                 </Text>
               </TouchableOpacity>
             </View>
@@ -249,8 +496,6 @@ const styles = StyleSheet.create({
     maxWidth: 420,
   },
 
-  // DESKTOP VIEW ONLY
-
   desktopCard: {
     backgroundColor: "#FFFFFF",
     padding: 32,
@@ -266,8 +511,6 @@ const styles = StyleSheet.create({
     shadowRadius: 15,
     elevation: 5,
   },
-
-  // APPLICATION LOGO
 
   logoContainer: {
     width: 76,
@@ -293,8 +536,6 @@ const styles = StyleSheet.create({
     marginBottom: 30,
     color: "#77839A",
   },
-
-  // ORIGINAL INPUT DESIGN
 
   input: {
     backgroundColor: "#FFFFFF",
@@ -326,14 +567,64 @@ const styles = StyleSheet.create({
     fontWeight: "bold",
   },
 
-  // SIGNUP LINK
+  // INSTALL APP STYLES
+
+  installButton: {
+    flexDirection: "row",
+    backgroundColor: "#F8FAFC",
+    borderWidth: 1,
+    borderColor: "#94A3B8",
+    borderRadius: 8,
+    padding: 12,
+    minHeight: 44,
+    marginTop: 10,
+    justifyContent: "center",
+    alignItems: "center",
+    gap: 8,
+  },
+
+  installButtonText: {
+    fontSize: 15,
+    fontWeight: "bold",
+    color: "#182B4D",
+  },
+
+  installedContainer: {
+    flexDirection: "row",
+    justifyContent: "center",
+    alignItems: "center",
+    marginTop: 12,
+    gap: 6,
+  },
+
+  installedText: {
+    fontSize: 13,
+    fontWeight: "600",
+    color: "#15803D",
+  },
+
+  installMessageContainer: {
+    backgroundColor: "#EFF6FF",
+    borderWidth: 1,
+    borderColor: "#BFDBFE",
+    borderRadius: 8,
+    padding: 12,
+    marginTop: 12,
+  },
+
+  installMessageText: {
+    fontSize: 13,
+    lineHeight: 20,
+    color: "#1E40AF",
+    textAlign: "center",
+  },
 
   signupContainer: {
     flexDirection: "row",
     justifyContent: "center",
     alignItems: "center",
-    marginTop: 22,
-    gap: 6,
+    marginTop: 15,
+    gap: 2,
     flexWrap: "wrap",
   },
 
@@ -347,8 +638,6 @@ const styles = StyleSheet.create({
     fontWeight: "bold",
     color: "#1F4F9C",
   },
-
-  // ERROR MESSAGE
 
   errorContainer: {
     backgroundColor: "#FEF2F2",

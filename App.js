@@ -126,7 +126,41 @@ function Stat({ title, value, color }) {
   );
 }
 
-function AuthEntry() {
+// Web-only PWA installation; native Expo builds are unchanged.
+function InstallAppButton() {
+  const [installed, setInstalled] = useState(false);
+  const [hint, setHint] = useState("");
+  useEffect(() => {
+    if (Platform.OS !== "web") return;
+    const media = window.matchMedia("(display-mode: standalone)");
+    const update = () => setInstalled(media.matches || navigator.standalone === true || window.__advocateInstalled === true);
+    update();
+    window.addEventListener("appinstalled", update);
+    media.addEventListener?.("change", update);
+    return () => { window.removeEventListener("appinstalled", update); media.removeEventListener?.("change", update); };
+  }, []);
+  if (Platform.OS !== "web" || installed) return null;
+  const install = async () => {
+    const event = window.__advocateInstallPrompt;
+    if (event) {
+      window.__advocateInstallPrompt = null;
+      try { await event.prompt(); const result = await event.userChoice; setHint(result.outcome === "accepted" ? "Installation requested." : "Installation cancelled. Use your browser menu to try again."); }
+      catch (_) { setHint("Use your browser menu to install Advocate Desk."); }
+    } else {
+      setHint(/iPhone|iPad|iPod/i.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1)
+        ? "In Safari, tap Share → Add to Home Screen → Add."
+        : "Open Chrome or Edge menu → Install app or Add to Home screen. If unavailable, open the deployed HTTPS website in a supported browser.");
+    }
+  };
+  return <View style={{ width: "100%", maxWidth: 380, alignSelf: "center", marginBottom: 10 }}>
+    <TouchableOpacity accessibilityRole="button" onPress={install} style={{ borderWidth: 1, borderColor: "#93A5C0", borderRadius: 9, padding: 12, alignItems: "center", backgroundColor: "#FFFFFF" }}>
+      <Text style={{ color: "#182B4D", fontWeight: "700" }}>↓  Install App</Text>
+    </TouchableOpacity>
+    {!!hint && <Text accessibilityRole="alert" style={{ color: "#536078", marginTop: 8, fontSize: 13 }}>{hint}</Text>}
+  </View>;
+}
+
+function AuthEntry({ onAuthenticated }) {
   const [signup, setSignup] = useState(() => Platform.OS === 'web' && typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('signup') === '1');
   const [form, setForm] = useState({ name: '', email: '', phone: '', password: '', confirm: '' });
   const [busy, setBusy] = useState(false);
@@ -159,25 +193,25 @@ function AuthEntry() {
       }
       const { data, error: authError } = await supabase.auth.signUp({ email, password: form.password, options });
       if (authError) throw authError;
-      setForm({ name: '', email: '', phone: '', password: '', confirm: '' });
-      if (!data.session) setNotice('If registration is available for this email, check your inbox for the confirmation link. Verify your email before logging in.');
-      else if (Platform.OS === 'web' && typeof window !== 'undefined') {
-        const url = new URL(window.location.href); url.searchParams.delete('signup'); window.history.replaceState(null, '', url.toString());
+      if (data?.session) {
+        switchPage(false);
+        onAuthenticated(data.session);
+        return;
       }
+      // No session may mean confirmation is required or the address is already registered.
+      // Never bypass Supabase verification or expose whether an account exists.
+      setForm(prev => ({ ...prev, password: '', confirm: '' }));
+      setNotice('No login session was created. If email confirmation is enabled, check your inbox and spam folder. If you already have an account, return to Login.');
     } catch (e) { setError(e.message || 'Registration failed. Please try again.'); }
     finally { lock.current = false; setBusy(false); }
   };
-  if (!signup) return (
-    <View style={{ flex: 1, backgroundColor: '#F4F6FA' }}>
-      <View style={{ flex: 1 }}><LoginScreen /></View>
-      <SafeAreaView style={{ padding: 16, alignItems: 'center' }}>
-        <Text style={s.muted}>New employee?</Text>
-        <TouchableOpacity accessibilityRole="button" onPress={() => switchPage(true)} style={{ padding: 12 }}>
-          <Text style={s.close}>Create an account / Sign up</Text>
-        </TouchableOpacity>
-      </SafeAreaView>
-    </View>
+ if (!signup) {
+  return (
+    <LoginScreen
+      onSignup={() => switchPage(true)}
+    />
   );
+}
   return (
     <SafeAreaView style={s.safe}>
       <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
@@ -216,13 +250,14 @@ export default function App() {
 
   useEffect(() => {
     let mounted = true;
+    let authEventReceived = false;
 
     supabase.auth.getSession().then(({ data, error }) => {
       if (!mounted) return;
 
       if (error) console.log("Session Error:", error.message);
 
-      setSession(data?.session ?? null);
+      if (!authEventReceived) setSession(data?.session ?? null);
       setAuthLoading(false);
     }).catch((error) => {
       if (!mounted) return;
@@ -235,7 +270,9 @@ export default function App() {
     } = supabase.auth.onAuthStateChange((_event, newSession) => {
       if (!mounted) return;
 
-      setSession(newSession);
+      authEventReceived = true;
+      setSession(newSession ?? null);
+      setAuthLoading(false);
     });
 
     return () => {
@@ -910,7 +947,7 @@ export default function App() {
 
   const [currentDate, setCurrentDate] = useState(() => new Date());
   useEffect(() => {
-    const timer = setInterval(() => setCurrentDate(new Date()), 1000);
+    const timer = setInterval(() => setCurrentDate(new Date()), 60000);
     return () => clearInterval(timer);
   }, []);
 
@@ -972,7 +1009,7 @@ if (authLoading) {
 
 // SHOW LOGIN PAGE
 if (!session) {
-  return <AuthEntry />;
+  return <AuthEntry onAuthenticated={setSession} />;
 }
 
 // SHOW DASHBOARD AFTER LOGIN

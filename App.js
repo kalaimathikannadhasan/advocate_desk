@@ -379,15 +379,15 @@ export default function App() {
   const [alertOwner, setAlertOwner] = useState(null);
   const [syncBusy, setSyncBusy] = useState(false);
   const [syncMessage, setSyncMessage] = useState("");
-  const [autoCourtSync, setAutoCourtSync] = useState(false);
+  const [autoCourtSync, setAutoCourtSync] = useState(true);
   const syncLock = useRef(false);
   const syncGeneration = useRef(0);
-  const trackedCnr = row => (row.notes || "").match(/(?:^|\n)CNR: ([A-Z0-9]{16})(?:\n|$)/)?.[1];
+  const trackedCnr = row => (row.notes || "").match(/(?:^|\n)CNR: ([A-Z0-9]{16})(?:\r?\n|$)/)?.[1];
   const unreadCount = alertOwner === userId ? courtAlerts.filter(a => !a.read).length : 0;
   useEffect(() => {
     syncGeneration.current += 1;
     setCourtAlerts([]); setAlertOwner(userId); setSyncMessage("");
-    setAutoCourtSync(false); setSyncBusy(false);
+    setAutoCourtSync(true); setSyncBusy(false);
   }, [userId]);
 
   const loadCourtAlerts = async (uid = userId) => {
@@ -395,7 +395,7 @@ export default function App() {
     const { data, error } = await supabase.from("court_notifications").select("*").eq("user_id", uid).order("created_at", { ascending: false }).limit(200);
     if (activeUser.current !== uid) return;
     if (error) { setSyncMessage("Notification history unavailable: " + error.message); return; }
-    setCourtAlerts(data.map(a => ({ ...a, caseId: a.case_id, caseNumber: a.case_number, time: a.created_at })));
+    setCourtAlerts((data || []).map(a => ({ ...a, caseId: a.case_id, caseNumber: a.case_number, time: a.created_at })));
   };
   useEffect(() => {
     if (!userId) return;
@@ -414,12 +414,13 @@ export default function App() {
   };
 
   const syncTrackedCases = async () => {
-    if (!userId || syncLock.current || courtBusy || loading || saving || loggingOut) return;
+    if (!userId || syncLock.current || courtBusy || loading || saving || saveLock.current || logoutLock.current || loggingOut || modal) return;
     const uid = userId, generation = syncGeneration.current;
-    const tracked = cases.filter(trackedCnr);
+    const tracked = cases.filter(row => row.user_id === uid && trackedCnr(row) && !/^(closed|disposed|won|lost|completed)$/i.test(String(row.status || "").trim()));
     if (!tracked.length) { setSyncMessage("No imported CNR cases to check."); return; }
     syncLock.current = true; setSyncBusy(true); setSyncMessage("");
-    let succeeded = 0, failed = 0;
+    let succeeded = 0, failed = 0, missingDates = 0, queued = 0;
+    const failures = [];
     try {
       for (const row of tracked) {
         if (activeUser.current !== uid || syncGeneration.current !== generation) return;
@@ -427,12 +428,17 @@ export default function App() {
           const key = trackedCnr(row);
           const { data, error } = await supabase.functions.invoke("fetch-court-case", { body: { cnr: key } });
           if (activeUser.current !== uid || syncGeneration.current !== generation) return;
-          if (error || !data || data.cnr_number !== key || typeof data.case_number !== "string" || !data.case_number.trim()) throw new Error("Invalid court response");
+          if (error) { let detail = error.message; try { const body = await error.context?.json(); detail = body?.error || detail; } catch (_) {} throw new Error(detail); }
+          if (!data || data.cnr_number !== key || typeof data.case_number !== "string" || !data.case_number.trim()) throw new Error("Invalid court response");
           succeeded += 1;
-        } catch (_) { failed += 1; }
+          if (data.provider_refresh === "QUEUED" || data.provider_refresh === "PENDING") queued += 1;
+          if (typeof data.next_hearing !== "string" || data.next_hearing < new Date(Date.now() + 330 * 60000).toISOString().slice(0,10)) missingDates += 1;
+        } catch (e) { failed += 1; failures.push(`${row.case_number}: ${e.message || "Lookup failed"}`); }
       }
+      if (activeUser.current !== uid || syncGeneration.current !== generation) return;
+      await fetchAllData();
       await loadCourtAlerts(uid);
-      if (activeUser.current === uid && syncGeneration.current === generation) setSyncMessage(`Checked ${succeeded} case(s); ${failed} failed. ${failed ? "Verify your authorised API / Edge Function configuration." : "Review detected changes before editing your cases."}`);
+      if (activeUser.current === uid && syncGeneration.current === generation) setSyncMessage(`Checked ${succeeded} case(s); ${failed} failed. ${missingDates} response(s) without a current hearing date; ${queued} provider refresh(es) pending. ${failures.join("; ")}`);
     } finally {
       syncLock.current = false;
       if (activeUser.current === uid && syncGeneration.current === generation) setSyncBusy(false);
@@ -440,8 +446,16 @@ export default function App() {
   };
   const syncLatest = useRef(syncTrackedCases);
   syncLatest.current = syncTrackedCases;
+  const initialSync = useRef(null);
   useEffect(() => {
-    if (!userId || !autoCourtSync) return;
+    if (!userId || !autoCourtSync || loading || saving || modal || courtBusy || !cases.some(c => c.user_id === userId && trackedCnr(c))) return;
+    if (initialSync.current !== userId && !syncLock.current && !logoutLock.current) {
+      initialSync.current = userId;
+      void syncLatest.current();
+    }
+  }, [userId, autoCourtSync, loading, saving, modal, courtBusy, cases]);
+  useEffect(() => {
+    if (!userId || !autoCourtSync) { initialSync.current = null; return; }
     const timer = setInterval(() => { void syncLatest.current(); }, 15 * 60 * 1000);
     return () => clearInterval(timer);
   }, [userId, autoCourtSync]);
@@ -465,6 +479,7 @@ export default function App() {
       }
       if (courtRequest.current === request && activeUser.current === userId) {
         setCourtResult(data);
+        await fetchAllData();
         await loadCourtAlerts(userId);
       }
     } catch (error) {
@@ -495,7 +510,7 @@ export default function App() {
 
   // Fetch each table independently after authentication is ready.
   const fetchAllData = useCallback(async () => {
-    if (!userId) return;
+    if (!userId || activeUser.current !== userId) return;
     const currentRequest = ++requestId.current;
     setLoading(true);
 
@@ -506,16 +521,11 @@ export default function App() {
         ["payments", setPayments],
       ];
       const results = await Promise.allSettled(tables.map(async ([table]) => {
-        const { data, error } = await supabase
-          .from(table)
-          .select("*")
-          .eq("user_id", userId)
-          .order("created_at", { ascending: false });
-        if (error) throw error;
-        return data ?? [];
+        const rows = await fetchExportRows(table, userId);
+        return rows.sort((a,b) => String(b.created_at || "").localeCompare(String(a.created_at || "")));
       }));
 
-      if (currentRequest !== requestId.current) return;
+      if (currentRequest !== requestId.current || activeUser.current !== userId) return;
       const errors = [];
       results.forEach((result, index) => {
         const [table, setData] = tables[index];
@@ -726,8 +736,13 @@ export default function App() {
   const persistRecord = async (table, record, userId) => {
     if (!editing) return supabase.from(table).insert([record]).select().single();
     const { id, user_id, ...changes } = record;
-    return supabase.from(table).update(changes)
-      .eq("id", editing.id).eq("user_id", userId).select().single();
+    let query;
+    if (table === "cases" && (changes.next_hearing ?? null) === (editing.next_hearing ?? null)) delete changes.next_hearing;
+    query = supabase.from(table).update(changes).eq("id", editing.id).eq("user_id", userId);
+    if (table === "cases" && Object.prototype.hasOwnProperty.call(changes, "next_hearing")) {
+      query = editing.next_hearing == null ? query.is("next_hearing", null) : query.eq("next_hearing", editing.next_hearing);
+    }
+    return query.select().single();
   };
 
   const resolveClient = (name) => {
@@ -1071,6 +1086,10 @@ if (!session) {
           <>
             <Text style={s.heading}>Good day, Advocate</Text>
             <Text style={s.muted}>Your office overview.</Text>
+            {unreadCount > 0 && <View style={s.notificationCard}>
+              <Text accessibilityLiveRegion="polite" style={s.notificationTitle}>🔔 {unreadCount} unread court update(s)</Text>
+              <Button title="View Court Notifications" secondary onPress={() => setTab("Notifications")} />
+            </View>}
             <Text style={s.currentDate}>{currentDate.toLocaleDateString("en-IN", {
               weekday: "long", day: "numeric", month: "long", year: "numeric", timeZone: "Asia/Kolkata"
             })}</Text>
@@ -1096,6 +1115,8 @@ if (!session) {
               {nearHearings.map(c => <Text key={c.id} style={s.body}>{c.next_hearing} · {c.case_number} · {getClientName(c.client_id)}</Text>)}
             </View>}
             <Button title="↻ Refresh All Data" secondary onPress={fetchAllData} disabled={loading || saving} />
+            <Button title={syncBusy ? "Checking court dates..." : "Sync Hearing Dates from eCourts"} secondary onPress={syncTrackedCases} disabled={syncBusy || courtBusy || loading || saving || loggingOut} />
+            {!!syncMessage && <Text accessibilityLiveRegion="polite" style={s.body}>{syncMessage}</Text>}
             <Button title={exporting ? "Exporting..." : "Export All Data to Excel"} onPress={exportAllData} disabled={saving || loggingOut} />
             {!!exportError && <Text accessibilityRole="alert" style={{ color: "#DC2626" }}>{exportError}</Text>}
 
@@ -1219,10 +1240,10 @@ if (!session) {
         </>}
         {tab === "Notifications" && <>
           <Text style={s.heading}>Notifications ({unreadCount} unread)</Text>
-          <Text style={s.muted}>Saved court change notifications (latest 200). Review and verify changes before updating case records.</Text>
+          <Text style={s.muted}>Saved court change notifications (latest 200). Valid future hearing dates are saved automatically. Verify against the official court record.</Text>
           <Button title={syncBusy ? "Checking court cases..." : "Check eCourts Updates Now"} onPress={syncTrackedCases} disabled={syncBusy || courtBusy || loading || saving || loggingOut} />
           <Button title={autoCourtSync ? "Stop automatic checks" : "Enable automatic checks (15 min)"} secondary onPress={() => setAutoCourtSync(v => !v)} />
-          <Text style={s.muted}>Automatic checks run only while this app is active and require a configured court data API. Alerts are saved in Supabase; push delivery is not enabled.</Text>
+          <Text style={s.muted}>Automatic checks run every 15 minutes while this app is active. Provider data may be cached. Alerts are saved in Supabase; push delivery is not enabled.</Text>
           {!!syncMessage && <Text accessibilityRole="alert" style={s.body}>{syncMessage}</Text>}
           <Button title="Mark All as Read" secondary onPress={() => markCourtRead(null)} disabled={!unreadCount} />
           {alertOwner === userId && courtAlerts.map(a => <View key={a.id} style={[s.card, !a.read && {borderLeftWidth:4,borderLeftColor:"#D97706"}]}>
@@ -1255,7 +1276,7 @@ if (!session) {
             <Button title="Open Official CNR Search" onPress={() => openOfficial("https://services.ecourts.gov.in/ecourtindia_v6/")} />
             <Text style={s.muted}>Enter the CNR on the official site and complete its verification. Then return here to import manually.</Text>
             <Button title={courtBusy ? "Fetching..." : "Fetch Case (Configured API)"} onPress={fetchCourtCase} disabled={courtBusy || syncBusy || saving || !/^[A-Z0-9]{16}$/.test(cnr)} />
-            <Text style={s.muted}>Live retrieval requires an authorised backend Edge Function. It is not included in this file.</Text>
+            <Text style={s.muted}>Live retrieval uses the configured third-party court data API. Data may be cached; verify important dates on the official portal.</Text>
             {!!courtError && <Text accessibilityRole="alert" style={{color:"#DC2626", marginTop:8}}>{courtError}</Text>}
             {courtResult && <View style={s.notificationItem}>
               <Text style={s.cardTitle}>{courtResult.case_number}</Text>

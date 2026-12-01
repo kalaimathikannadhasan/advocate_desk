@@ -7,7 +7,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   SafeAreaView, View, Text, TextInput, TouchableOpacity,
-  ScrollView, StyleSheet, Alert, Modal, KeyboardAvoidingView, Platform, Linking
+  ScrollView, StyleSheet, Alert, Modal, KeyboardAvoidingView, Platform, Linking, AppState
 } from "react-native";
 import { StatusBar } from "expo-status-bar";
 import { supabase } from "./lib/supabase";
@@ -76,6 +76,18 @@ async function saveWorkbook(book, filename) {
 const tabs = ["Dashboard", "Clients", "Cases", "Civil Cases", "Criminal Cases", "Won Cases", "Court Orders", "Supreme Court", "eCourts", "Notifications", "Hearings", "Fees", "Documents", "Advocate"];
 const isWon = c => String(c.status || "").trim().toLowerCase() === "won";
 const category = c => String(c.case_type || "").trim().toLowerCase();
+// The cases table is the only source of the current hearing date.
+const hearingLabel = row => row?.next_hearing || "Not set";
+const isOpenCase = row => !/^(closed|disposed|won|lost|completed)$/i.test(String(row?.status || "").trim());
+const groupCasesByClient = rows => {
+  const groups = new Map();
+  for (const row of rows) {
+    const group = groups.get(row.client_id) || [];
+    group.push(row); groups.set(row.client_id, group);
+  }
+  for (const group of groups.values()) group.sort((a,b) => (a.next_hearing || "9999-12-31").localeCompare(b.next_hearing || "9999-12-31"));
+  return groups;
+};
 
 const emptyClient = { name: "", phone: "", email: "", address: "", notes: "" };
 const emptyCase = {
@@ -390,18 +402,23 @@ export default function App() {
     setAutoCourtSync(true); setSyncBusy(false);
   }, [userId]);
 
+  const alertRequest = useRef(0);
   const loadCourtAlerts = async (uid = userId) => {
-    if (!uid) return;
-    const { data, error } = await supabase.from("court_notifications").select("*").eq("user_id", uid).order("created_at", { ascending: false }).limit(200);
-    if (activeUser.current !== uid) return;
-    if (error) { setSyncMessage("Notification history unavailable: " + error.message); return; }
-    setCourtAlerts((data || []).map(a => ({ ...a, caseId: a.case_id, caseNumber: a.case_number, time: a.created_at })));
+    if (!uid || activeUser.current !== uid) return;
+    const request = ++alertRequest.current;
+    try {
+      const { data, error } = await supabase.from("court_notifications").select("*").eq("user_id", uid).order("created_at", { ascending: false }).limit(200);
+      if (activeUser.current !== uid || request !== alertRequest.current) return;
+      if (error) throw error;
+      setCourtAlerts((data || []).map(a => ({ ...a, caseId: a.case_id, caseNumber: a.case_number, time: a.created_at })));
+    } catch (error) {
+      if (activeUser.current === uid && request === alertRequest.current) setSyncMessage("Notification history unavailable: " + (error.message || "Refresh failed"));
+    }
   };
   useEffect(() => {
     if (!userId) return;
     void loadCourtAlerts(userId);
-    const timer = setInterval(() => { void loadCourtAlerts(userId); }, 60000);
-    return () => clearInterval(timer);
+
   }, [userId]);
   const markCourtRead = async (id) => {
     const uid = userId;
@@ -414,9 +431,9 @@ export default function App() {
   };
 
   const syncTrackedCases = async () => {
-    if (!userId || syncLock.current || courtBusy || loading || saving || saveLock.current || logoutLock.current || loggingOut || modal) return;
+    if (!userId || syncLock.current || refreshingData.current || courtBusy || loading || saving || saveLock.current || logoutLock.current || loggingOut || modal) return;
     const uid = userId, generation = syncGeneration.current;
-    const tracked = cases.filter(row => row.user_id === uid && trackedCnr(row) && !/^(closed|disposed|won|lost|completed)$/i.test(String(row.status || "").trim()));
+    const tracked = cases.filter(row => row.user_id === uid && trackedCnr(row) && isOpenCase(row));
     if (!tracked.length) { setSyncMessage("No imported CNR cases to check."); return; }
     syncLock.current = true; setSyncBusy(true); setSyncMessage("");
     let succeeded = 0, failed = 0, missingDates = 0, queued = 0;
@@ -436,9 +453,9 @@ export default function App() {
         } catch (e) { failed += 1; failures.push(`${row.case_number}: ${e.message || "Lookup failed"}`); }
       }
       if (activeUser.current !== uid || syncGeneration.current !== generation) return;
-      await fetchAllData();
+      const refreshed = await fetchAllData(true);
       await loadCourtAlerts(uid);
-      if (activeUser.current === uid && syncGeneration.current === generation) setSyncMessage(`Checked ${succeeded} case(s); ${failed} failed. ${missingDates} response(s) without a current hearing date; ${queued} provider refresh(es) pending. ${failures.join("; ")}`);
+      if (activeUser.current === uid && syncGeneration.current === generation) setSyncMessage(`Checked ${succeeded} case(s); ${failed} failed. ${missingDates} response(s) without a current hearing date; ${queued} provider refresh(es) pending. ${refreshed ? "Saved case information refreshed. " : "Case refresh incomplete; retry Refresh All Data. "}${failures.join("; ")}`);
     } finally {
       syncLock.current = false;
       if (activeUser.current === uid && syncGeneration.current === generation) setSyncBusy(false);
@@ -448,8 +465,8 @@ export default function App() {
   syncLatest.current = syncTrackedCases;
   const initialSync = useRef(null);
   useEffect(() => {
-    if (!userId || !autoCourtSync || loading || saving || modal || courtBusy || !cases.some(c => c.user_id === userId && trackedCnr(c))) return;
-    if (initialSync.current !== userId && !syncLock.current && !logoutLock.current) {
+    if (!userId || !autoCourtSync || loading || saving || modal || courtBusy || !cases.some(c => c.user_id === userId && trackedCnr(c) && isOpenCase(c))) return;
+    if (initialSync.current !== userId && !syncLock.current && !refreshingData.current && !logoutLock.current) {
       initialSync.current = userId;
       void syncLatest.current();
     }
@@ -479,7 +496,7 @@ export default function App() {
       }
       if (courtRequest.current === request && activeUser.current === userId) {
         setCourtResult(data);
-        await fetchAllData();
+        await fetchAllData(true);
         await loadCourtAlerts(userId);
       }
     } catch (error) {
@@ -507,12 +524,17 @@ export default function App() {
   };
 
   const requestId = useRef(0);
+  const refreshingData = useRef(false);
+  const [caseRefreshError, setCaseRefreshError] = useState("");
+  const [lastCaseRefresh, setLastCaseRefresh] = useState(null);
 
   // Fetch each table independently after authentication is ready.
-  const fetchAllData = useCallback(async () => {
-    if (!userId || activeUser.current !== userId) return;
+  const fetchAllData = useCallback(async (silent = false) => {
+    if (!userId || activeUser.current !== userId) return false;
+    const quiet = silent === true;
     const currentRequest = ++requestId.current;
-    setLoading(true);
+    refreshingData.current = true;
+    if (!quiet) setLoading(true);
 
     try {
       const tables = [
@@ -525,27 +547,32 @@ export default function App() {
         return rows.sort((a,b) => String(b.created_at || "").localeCompare(String(a.created_at || "")));
       }));
 
-      if (currentRequest !== requestId.current || activeUser.current !== userId) return;
+      if (currentRequest !== requestId.current || activeUser.current !== userId) return false;
       const errors = [];
       results.forEach((result, index) => {
         const [table, setData] = tables[index];
         if (result.status === "fulfilled") {
           setData(result.value);
+          if (table === "cases") { setLastCaseRefresh(new Date().toISOString()); setCaseRefreshError(""); }
           console.log(`${table}: ${result.value.length} rows loaded`);
         } else {
           const error = result.reason;
           console.error(`Supabase ${table}:`, error?.code, error?.message);
           errors.push(`${table}: ${error?.message || String(error)}`);
+          if (table === "cases") setCaseRefreshError("Unable to refresh hearing dates. Displaying the last successfully loaded values.");
         }
       });
-      if (errors.length) Alert.alert("Database Error", errors.join("\n"));
+      if (errors.length && !quiet) Alert.alert("Database Error", errors.join("\n"));
+      return errors.length === 0;
     } catch (error) {
       if (currentRequest === requestId.current) {
         console.error("Fetch Error:", error?.message);
-        Alert.alert("Database Error", error?.message || String(error));
+        setCaseRefreshError("Unable to refresh case information. Please retry.");
+        if (!quiet) Alert.alert("Database Error", error?.message || String(error));
       }
+      return false;
     } finally {
-      if (currentRequest === requestId.current) setLoading(false);
+      if (currentRequest === requestId.current) { refreshingData.current = false; setLoading(false); }
     }
   }, [userId]);
 
@@ -554,12 +581,31 @@ export default function App() {
     setClients([]);
     setCases([]);
     setPayments([]);
+    setLastCaseRefresh(null); setCaseRefreshError(""); refreshingData.current = false;
     if (!userId) {
       setLoading(false);
       return;
     }
     fetchAllData();
-    return () => { requestId.current += 1; };
+    return () => { requestId.current += 1; refreshingData.current = false; };
+  }, [authLoading, userId, fetchAllData]);
+
+  // Read committed database changes from other sessions/devices as well.
+  // No extra court API calls, no new Realtime publication required.
+  useEffect(() => {
+    if (!userId || authLoading) return;
+    const refresh = () => {
+      if (activeUser.current !== userId || refreshingData.current || saveLock.current || syncLock.current || logoutLock.current) return;
+      void (async () => { await fetchAllData(true); if (activeUser.current === userId) await loadCourtAlerts(userId); })();
+    };
+    const timer = setInterval(refresh, 60000);
+    const appState = Platform.OS !== "web" ? AppState.addEventListener("change", state => { if (state === "active") refresh(); }) : null;
+    if (Platform.OS === "web" && typeof window !== "undefined") window.addEventListener("focus", refresh);
+    return () => {
+      clearInterval(timer);
+      appState?.remove();
+      if (Platform.OS === "web" && typeof window !== "undefined") window.removeEventListener("focus", refresh);
+    };
   }, [authLoading, userId, fetchAllData]);
 
   useEffect(() => {
@@ -675,7 +721,9 @@ export default function App() {
       const book = XLSX.utils.book_new();
       const columns = (rows, defaults) => [...new Set([...defaults, ...rows.flatMap(row => Object.keys(row))])];
       addExportSheet(book, "Summary", [{ clients: allClients.length, cases: allCases.length, active_cases: allCases.filter(row => row.status === "Active").length, total_received: paymentRows.reduce((sum, row) => sum + Number(row.paid_amount || 0), 0), pending_fees: paymentRows.reduce((sum, row) => sum + row.balance, 0), documents: attachments.length, exported_at: new Date().toISOString() }], ["clients", "cases", "active_cases", "total_received", "pending_fees", "documents", "exported_at"]);
-      addExportSheet(book, "Clients", allClients, columns(allClients, ["id", "name", "phone", "email", "address", "notes"]));
+      const exportGroups = groupCasesByClient(allCases);
+      const clientRows = allClients.map(client => ({...client, linked_case_hearings: (exportGroups.get(client.id) || []).map(c => `${c.case_number}: ${hearingLabel(c)}`).join("; ")}));
+      addExportSheet(book, "Clients", clientRows, columns(clientRows, ["id", "name", "phone", "email", "address", "notes", "linked_case_hearings"]));
       addExportSheet(book, "Cases", caseRows, columns(caseRows, ["id", "case_number", "case_type", "client_id", "client_name", "court_name", "next_hearing", "status", "petitioner", "respondent", "judge_name", "notes"]));
       addExportSheet(book, "Hearings", caseRows.filter(row => row.next_hearing), ["id", "case_number", "client_name", "court_name", "next_hearing", "status", "notes"]);
       addExportSheet(book, "Fees", paymentRows, columns(paymentRows, ["id", "client_id", "client_name", "case_id", "case_number", "total_fee", "paid_amount", "balance", "payment_date", "payment_mode"]));
@@ -798,7 +846,7 @@ export default function App() {
       const { data, error } = await persistRecord("client_details", newClient, user.id);
 
       if (error) throw error;
-      requestId.current += 1; setLoading(false);
+      requestId.current += 1; refreshingData.current = false; setLoading(false);
 
       setClients((prev) => editing ? prev.map(row => row.id === data.id ? data : row) : [data, ...prev]);
       setClientForm({ ...emptyClient });
@@ -817,6 +865,12 @@ export default function App() {
   const addCase = async () => {
     if (logoutLock.current || saveLock.current) return;
     setFormError("");
+    if (editing && modal === "case") {
+      const live = cases.find(c => c.id === editing.id);
+      if (live && (live.next_hearing ?? null) !== (editing.next_hearing ?? null) && caseForm.next !== (editing.next_hearing ?? "")) {
+        setFormError("Hearing date changed. Use latest saved date or reopen the case before saving."); return;
+      }
+    }
     if (!caseForm.number.trim() || !caseForm.client.trim()) {
       setFormError("Enter case number and client name.");
       return;
@@ -851,7 +905,7 @@ export default function App() {
       const { data, error } = await persistRecord("cases", newCase, user.id);
 
       if (error) throw error;
-      requestId.current += 1; setLoading(false);
+      requestId.current += 1; refreshingData.current = false; setLoading(false);
 
       setCases((prev) => editing ? prev.map(row => row.id === data.id ? data : row) : [data, ...prev]);
       setCaseForm({ ...emptyCase });
@@ -929,7 +983,7 @@ export default function App() {
       const { data, error } = await persistRecord("payments", newPayment, user.id);
 
       if (error) throw error;
-      requestId.current += 1; setLoading(false);
+      requestId.current += 1; refreshingData.current = false; setLoading(false);
 
       setPayments((prev) => editing ? prev.map(row => row.id === data.id ? data : row) : [data, ...prev]);
       setPaymentForm({ ...emptyPayment });
@@ -989,6 +1043,22 @@ export default function App() {
     const days = (Date.parse(c.next_hearing) - Date.parse(today)) / 86400000;
     return c.status === "Active" && days > 0 && days <= 7;
   });
+  const casesByClient = useMemo(() => groupCasesByClient(cases), [cases]);
+  const casesById = useMemo(() => new Map(cases.map(c => [String(c.id), c])), [cases]);
+  const editingCase = modal === "case" && editing ? casesById.get(String(editing.id)) : null;
+  const hearingConflict = !!editingCase && (editingCase.next_hearing ?? "") !== (editing.next_hearing ?? "");
+  // Keep untouched inputs current; never replace a user's intentional date edit.
+  useEffect(() => {
+    if (!hearingConflict || saving || saveLock.current || caseForm.next !== (editing.next_hearing ?? "")) return;
+    setCaseForm(prev => ({ ...prev, next: editingCase.next_hearing ?? "" }));
+    setEditing(prev => prev && ({ ...prev, next_hearing: editingCase.next_hearing ?? null }));
+  }, [hearingConflict, editingCase, editing, caseForm.next, saving]);
+  const clientCaseSummary = clientId => (casesByClient.get(clientId) || []).map(row => (
+    <View key={row.id} style={s.notificationItem}>
+      <Text style={s.body}>{row.case_number} · {row.status || "Active"}</Text>
+      <Text style={s.date}>Next hearing: {hearingLabel(row)}</Text>
+    </View>
+  ));
   const filteredClients = clients.filter((c) =>
     `${c.name || ""} ${c.phone || ""}`
       .toLowerCase().includes(search.toLowerCase())
@@ -1080,6 +1150,8 @@ if (!session) {
       </View>
 
       <ScrollView style={s.content} keyboardShouldPersistTaps="handled">
+        {!!caseRefreshError && <Text accessibilityRole="alert" style={s.notificationDate}>{caseRefreshError}</Text>}
+        {!!lastCaseRefresh && <Text style={s.muted}>Case information refreshed: {new Date(lastCaseRefresh).toLocaleString("en-IN", {timeZone:"Asia/Kolkata"})} (IST)</Text>}
 
         {/* DASHBOARD */}
         {tab === "Dashboard" && (
@@ -1183,6 +1255,8 @@ if (!session) {
                 <Text style={s.body}>Email: {c.email || "—"}</Text>
                 <Text style={s.body}>Address: {c.address || "—"}</Text>
                 <Text style={s.muted}>{c.notes || ""}</Text>
+                <Text style={s.sectionTitle}>Linked cases and hearing dates</Text>
+                {casesByClient.get(c.id)?.length ? clientCaseSummary(c.id) : <Text style={s.muted}>No linked cases.</Text>}
                 <Button title="Edit Client" secondary onPress={() => openEdit("client", c)} disabled={loggingOut || saving} />
                 <Button title="Documents / Upload File" secondary onPress={() => openDocuments("client", c)} disabled={loggingOut || saving} />
               </View>
@@ -1235,6 +1309,7 @@ if (!session) {
           {loading ? <Text style={s.empty}>Loading cases...</Text> : filteredCases.length === 0 ? <Text style={s.empty}>No cases found.</Text> : filteredCases.map(c => <View key={c.id} style={s.card}>
             <Text style={s.cardTitle}>{c.case_number} {isWon(c) ? "· Won" : ""}</Text>
             <Text style={s.body}>{getClientName(c.client_id)} · {c.court_name || "Court not set"}</Text>
+            <Text style={s.date}>Next hearing: {hearingLabel(c)}</Text>
             <Button title="Manage Court Orders" onPress={() => openDocuments("order", c)} disabled={saving || loggingOut} />
           </View>)}
         </>}
@@ -1250,6 +1325,7 @@ if (!session) {
             <Text style={s.cardTitle}>{a.title}</Text>
             <Text style={s.body}>{a.caseNumber} · {a.cnr}</Text>
             <Text style={s.body}>{a.message}</Text>
+            {casesById.has(String(a.caseId)) && <Text style={s.date}>Current saved hearing: {hearingLabel(casesById.get(String(a.caseId)))}</Text>}
             <Text style={s.muted}>{new Date(a.time).toLocaleString("en-IN", {timeZone:"Asia/Kolkata"})}</Text>
             <Button title="Mark as Read" secondary disabled={a.read} onPress={() => markCourtRead(a.id)} />
             <Button title="Verify on eCourts" secondary onPress={() => openOfficial("https://services.ecourts.gov.in/ecourtindia_v6/")} />
@@ -1280,7 +1356,8 @@ if (!session) {
             {!!courtError && <Text accessibilityRole="alert" style={{color:"#DC2626", marginTop:8}}>{courtError}</Text>}
             {courtResult && <View style={s.notificationItem}>
               <Text style={s.cardTitle}>{courtResult.case_number}</Text>
-              {[["Court",courtResult.court_name],["Case type",courtResult.case_type],["Hearing",courtResult.next_hearing],["Status",courtResult.court_case_status]].map(([label,value]) => <Text key={label} style={s.body}>{label}: {typeof value === "string" ? value : "—"}</Text>)}
+              {[["Court",courtResult.court_name],["Case type",courtResult.case_type],["Provider hearing (lookup result)",courtResult.next_hearing],["Status",courtResult.court_case_status]].map(([label,value]) => <Text key={label} style={s.body}>{label}: {typeof value === "string" ? value : "—"}</Text>)}
+              {cases.filter(c => trackedCnr(c) === courtResult.cnr_number).map(c => <Text key={c.id} style={s.date}>Saved hearing ({c.case_number}): {hearingLabel(c)}</Text>)}
             </View>}
             <Button title={courtResult ? "Review & Import Case" : "Manual Case Import"} secondary onPress={prepareCourtImport} disabled={saving || courtBusy || !/^[A-Z0-9]{16}$/.test(cnr)} />
           </View>
@@ -1317,6 +1394,7 @@ if (!session) {
             <Button title="Client Folder" onPress={() => openDocuments("client", client)} disabled={saving || loggingOut} />
             {cases.filter(c => c.client_id === client.id).map(c => <View key={c.id} style={s.notificationItem}>
               <Text style={s.body}>{c.case_number} · {c.case_type}</Text>
+              <Text style={s.date}>Next hearing: {hearingLabel(c)}</Text>
               <Button title="Case Documents" secondary onPress={() => openDocuments("case", c)} disabled={saving || loggingOut} />
               <Button title="Court Orders" secondary onPress={() => openDocuments("order", c)} disabled={saving || loggingOut} />
             </View>)}
@@ -1381,6 +1459,7 @@ if (!session) {
               <View style={s.card} key={p.id}>
                 <Text style={s.cardTitle}>{getClientName(p.client_id)}</Text>
                 <Text style={s.body}>Case: {getCaseNumber(p.case_id)}</Text>
+                {p.case_id && casesById.has(String(p.case_id)) && <Text style={s.body}>Next hearing: {hearingLabel(casesById.get(String(p.case_id)))}</Text>}
                 <Text style={s.body}>Total: {money(p.total_fee)}</Text>
                 <Text style={s.body}>Paid: {money(p.paid_amount)}</Text>
                 <Text style={s.date}>
@@ -1423,6 +1502,8 @@ if (!session) {
           </View>
           <ScrollView contentContainerStyle={{ padding: 18 }}>
             <Text style={s.cardTitle}>{documentTarget?.title}</Text>
+            {documentTarget?.kind === "case" && casesById.has(String(documentTarget.id)) && <Text style={s.date}>Next hearing: {hearingLabel(casesById.get(String(documentTarget.id)))}</Text>}
+            {documentTarget?.kind === "client" && clientCaseSummary(documentTarget.id)}
             <Text style={s.muted}>PDF, Word, Excel, JPG, PNG or TXT · 10 MB per file</Text>
             <Button title={documentBusy ? "Please wait..." : "+ Upload File"} onPress={uploadDocument} disabled={saving || loggingOut} />
             <Button title="Refresh Documents" secondary onPress={() => runDocumentTask(() => refreshDocuments(documentTarget))} disabled={saving || loggingOut} />
@@ -1479,6 +1560,7 @@ if (!session) {
                   <Field label="Email" value={clientForm.email} onChangeText={(v) => setClientForm({ ...clientForm, email: v })} />
                   <Field label="Address" value={clientForm.address} onChangeText={(v) => setClientForm({ ...clientForm, address: v })} />
                   <Field label="Notes" value={clientForm.notes} onChangeText={(v) => setClientForm({ ...clientForm, notes: v })} />
+                  {editing && clientCaseSummary(editing.id)}
                   <Button title={saving ? "Saving..." : editing ? "Update Client" : "Save Client"} onPress={addClient} disabled={saving} />
                 </>
               )}
@@ -1490,6 +1572,8 @@ if (!session) {
                   <Field label="Case type" value={caseForm.type} onChangeText={(v) => setCaseForm({ ...caseForm, type: v })} />
                   <Field label="Client name *" value={caseForm.client} onChangeText={(v) => setCaseForm({ ...caseForm, client: v })} />
                   <Field label="Court name" value={caseForm.court} onChangeText={(v) => setCaseForm({ ...caseForm, court: v })} />
+                  {editingCase && <Text style={s.muted}>Current saved hearing: {hearingLabel(editingCase)}</Text>}
+                  {hearingConflict && caseForm.next !== (editing.next_hearing ?? "") && <View style={s.notificationCard}><Text style={s.notificationDate}>The saved date changed while you were editing. Use the latest date or reopen this case before saving your own date.</Text><Button title="Use latest saved date" secondary disabled={saving} onPress={() => {setCaseForm(prev => ({...prev,next:editingCase.next_hearing ?? ""}));setEditing(prev => ({...prev,next_hearing:editingCase.next_hearing ?? null}));}} /></View>}
                   <Field label="Next hearing (YYYY-MM-DD)" value={caseForm.next} onChangeText={(v) => setCaseForm({ ...caseForm, next: v })} />
                   <Field label="Petitioner" value={caseForm.petitioner} onChangeText={(v) => setCaseForm({ ...caseForm, petitioner: v })} />
                   <Field label="Respondent" value={caseForm.respondent} onChangeText={(v) => setCaseForm({ ...caseForm, respondent: v })} />

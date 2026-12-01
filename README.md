@@ -1,8 +1,30 @@
-# Advocate Desk hearing sync patch
+# Advocate Desk — consistent hearing dates across modules
+
+This is an incremental frontend update based on the previously delivered CourtSync package. `cases.next_hearing` remains the sole persisted current hearing date. The earlier backend function and SQL migration are included unchanged for installations that have not yet deployed them.
+
+## If CourtSync is already installed
+1. Back up your existing App.js. Replace only App.js from this package; retain screens/login.js, lib, public, .env, and all other project files.
+2. Run `npx expo start --clear`. For the production PWA, export using `npx expo export --platform web` and deploy using your existing Vercel setup.
+3. No new SQL, tables, dependencies, RLS changes or Edge Function deployment is required for this incremental update when CourtSync is already working.
+
+## What's changed
+- Linked case hearing dates are derived from the shared cases state in Clients, the Edit Client form, Documents, Court Orders, Fees (case-linked payment records), and document dialogs. Dashboard, case lists and Hearings continue to use the same state.
+- The eCourts lookup result is explicitly distinguished from the current saved date; historical notifications retain their original message and show the current saved date separately.
+- Refresh saved case data after eCourts lookups and batch sync. While the app is running, silently refresh the existing owner-scoped database records and notification list every 60 seconds, on web focus and on native app resume (skip overlapping operations). This is database polling, not extra court API calls or a realtime subscription. The existing 15-minute court checks are retained.
+- Current saved date updates untouched case-edit inputs. Unsaved user-entered dates are preserved with a conflict warning and must be reconciled. The existing database compare-and-set check remains in place.
+- Excel Clients sheet derives linked_case_hearings from the same fetched case rows as the Cases and Hearings sheets. Existing exports remain.
+- Last successful database refresh time and case refresh failures are visible. The refresh timestamp is not a timestamp of the last official court update.
+
+## Validation for this update
+`tests/check_consistency.cjs` passed with the available TypeScript parser and Node.js. It tests JSX parsing, linked-case grouping, changed hearing sort order, missing dates, terminal status helper and static source guards. These are local smoke tests; they do not prove RLS or browser/mobile runtime behavior. The supplied backend and migration were checked byte-for-byte against the earlier CourtSync files. Live API/database testing remains necessary.
+
+Staging acceptance: use a disposable imported CNR case with a changed date. Confirm the new date in the Cases table, Clients, Case Details, Dashboard, Hearing Calendar, Notifications, Documents and any linked Fees records; export Excel and compare. Open the same account on another device and verify refresh within the polling interval while active. Verify historical notification messages remain unchanged; verify a repeat date does not duplicate alerts. Open a case edit form, change its date on another device, and test both untouched and manually edited form behavior. Test two independent accounts for owner isolation, existing document actions, login, registration and PWA. No role-based access is reintroduced.
+
+## If the earlier CourtSync backend is not yet installed
 
 Based on the uploaded no-RBAC App.js and prior owner-only fetch-court-case function. Keep all other project files and RLS policies. This patch requires existing cases, court_notifications, court_snapshots and their existing owner-only access policies. Do not rerun an old RBAC migration.
 
-## Install
+### Original CourtSync installation
 1. Back up the database and App.js; test in staging. Run `supabase/migrations/20261201140200_hearing_sync.sql` in Supabase SQL Editor. This replaces only the existing snapshot RPC and grants server access; no table creation or deletion. If there is an error stop and inspect the schema.
 2. Copy the supplied App.js and supabase/functions/fetch-court-case/index.ts into the current project. Keep the existing login.js, PWA assets, lib and environment configuration.
 3. Run `npx supabase functions deploy fetch-court-case --no-verify-jwt`. The function verifies the user's bearer token internally. Keep ECOURTS_API_KEY server-side.

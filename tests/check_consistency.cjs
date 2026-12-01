@@ -1,0 +1,32 @@
+// Local source and pure-logic smoke tests. Not an Expo or Supabase integration test.
+// Run with TypeScript installed: node tests/check_consistency.cjs
+const fs=require('node:fs'), path=require('node:path'), assert=require('node:assert/strict'), vm=require('node:vm');
+const ts=require('typescript');
+const filename=path.join(__dirname,'..','App.js');
+const source=fs.readFileSync(filename,'utf8');
+const tree=ts.createSourceFile(filename,source,ts.ScriptTarget.Latest,true,ts.ScriptKind.JSX);
+assert.equal(tree.parseDiagnostics.length,0,'JSX must parse');
+const needed=['hearingLabel','isOpenCase','groupCasesByClient'];
+const statements=tree.statements.filter(n=>ts.isVariableStatement(n)&&n.declarationList.declarations.some(d=>needed.includes(d.name.getText(tree))));
+assert.equal(statements.length,needed.length);
+const ctx=vm.createContext({});
+vm.runInContext(statements.map(n=>n.getText(tree)).join('\n')+'\nthis.helpers={hearingLabel,isOpenCase,groupCasesByClient};',ctx);
+const {hearingLabel,isOpenCase,groupCasesByClient}=ctx.helpers;
+const original=[{id:'a',client_id:'C1',case_number:'A',next_hearing:'2026-12-01',status:'Active'},{id:'b',client_id:'C1',case_number:'B',next_hearing:'2026-12-12',status:'Active'},{id:'c',client_id:'C2',case_number:'C',next_hearing:null,status:'Won'}];
+const updated=original.map(c=>c.id==='a'?{...c,next_hearing:'2026-12-15'}:c);
+assert.equal(groupCasesByClient(original).get('C1')[0].id,'a');
+const group=groupCasesByClient(updated);
+assert.equal(group.get('C1')[0].id,'b');
+assert.equal(group.get('C1')[1].id,'a');
+assert.equal(hearingLabel(group.get('C1')[1]),'2026-12-15');
+assert.equal(group.get('C2').length,1);
+assert.equal(hearingLabel(group.get('C2')[0]),'Not set');
+assert.equal(isOpenCase(original[2]),false);
+assert.equal(isOpenCase(updated[0]),true);
+assert.equal(original[0].next_hearing,'2026-12-01');
+assert.match(source,/const timer = setInterval\(refresh, 60000\)/);
+assert.match(source,/await fetchAllData\(true\)/);
+assert.match(source,/caseForm.next !== \(editing.next_hearing \?\? ""\)/);
+assert.match(source,/query\.eq\("next_hearing", editing\.next_hearing\)/);
+assert.match(source,/\.eq\("user_id", uid\)/);
+console.log('PASS: JSX syntax, client grouping, rescheduled hearing ordering, client grouping isolation, missing date display, terminal case check, and static sync/edit guards.');

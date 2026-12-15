@@ -1,6 +1,9 @@
-
 {
-  "framework": null,
-  "buildCommand": "npx expo export --platform web",
-  "outputDirectory": "dist"
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "rewrites": [
+    {
+      "source": "/(.*)",
+      "destination": "/index.html"
+    }
+  ]
 }

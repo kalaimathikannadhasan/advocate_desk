@@ -73,7 +73,39 @@ async function saveWorkbook(book, filename) {
 
 
 
-const tabs = ["Dashboard", "Clients", "Cases", "Civil Cases", "Criminal Cases", "Won Cases", "Court Orders", "Supreme Court", "eCourts", "Notifications", "Hearings", "Fees", "Documents", "Advocate"];
+
+const tabs = [
+  "Dashboard", "Clients", "Cases", "Civil Cases",
+  "Criminal Cases", "Won Cases", "Court Orders",
+  "Supreme Court", "eCourts", "Notifications",
+  "Hearings", "Fees", "Documents", "Advocate"
+];
+
+const TAB_ROUTES = {
+  Dashboard: "/dashboard",
+  Clients: "/clients",
+  Cases: "/cases",
+  "Civil Cases": "/civil-cases",
+  "Criminal Cases": "/criminal-cases",
+  "Won Cases": "/won-cases",
+  "Court Orders": "/court-orders",
+  "Supreme Court": "/supreme-court",
+  eCourts: "/ecourts",
+  Notifications: "/notifications",
+  Hearings: "/hearings",
+  Fees: "/fees",
+  Documents: "/documents",
+  Advocate: "/advocate"
+};
+
+const getTabFromPath = (pathname) => {
+  const matchedTab = Object.keys(TAB_ROUTES).find(
+    tab => TAB_ROUTES[tab] === pathname
+  );
+
+  return matchedTab || "Dashboard";
+};
+
 const isWon = c => String(c.status || "").trim().toLowerCase() === "won";
 const category = c => String(c.case_type || "").trim().toLowerCase();
 // The cases table is the only source of the current hearing date.
@@ -292,7 +324,44 @@ export default function App() {
       subscription.unsubscribe();
     };
   }, []);
-  const [tab, setTab] = useState("Dashboard");
+  
+const [tab, setTabState] = useState(() => {
+  if (Platform.OS === "web" && typeof window !== "undefined") {
+    return getTabFromPath(window.location.pathname);
+  }
+
+  return "Dashboard";
+});
+
+// Update tab and browser URL
+const setTab = (nextTab) => {
+  setTabState(nextTab);
+
+  if (Platform.OS === "web" && typeof window !== "undefined") {
+    const path = TAB_ROUTES[nextTab] || "/dashboard";
+
+    if (window.location.pathname !== path) {
+      window.history.pushState({ tab: nextTab }, "", path);
+    }
+  }
+};
+
+// Browser back / forward support
+useEffect(() => {
+  if (Platform.OS !== "web") return;
+
+  const handlePopState = () => {
+    setTabState(getTabFromPath(window.location.pathname));
+    setSearch("");
+  };
+
+  window.addEventListener("popstate", handlePopState);
+
+  return () => {
+    window.removeEventListener("popstate", handlePopState);
+  };
+}, []);
+
 
   const [clients, setClients] = useState([]);
   const [cases, setCases] = useState([]);
